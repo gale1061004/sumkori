@@ -1,54 +1,96 @@
 import * as THREE from 'three'
 import type { Audio } from '../engine/audio'
 import type { Input } from '../engine/input'
-import { Physics, RAPIER } from '../engine/physics'
+import { Physics } from '../engine/physics'
 import type { Renderer } from '../engine/renderer'
 import type { Quality } from '../engine/save'
 import { FollowCamera } from './camera'
-import { Collectibles } from './collectibles'
-import { CONFIG } from './config'
 import { tuning } from './tuning'
-import { Drones } from './drones'
-import { Effects } from './fx'
+import { Enemy, PathGrid } from './enemy'
 import { Player, type PlayerEvent } from './player'
-import { collect, createRun, damage, tick, type RunState } from './rules'
-import { World } from './world'
+import { collect, createRun, markCaught, markWon, tick, type RunState } from './rules'
+import { World, type HideSpot, type Interactable } from './world'
 
-export type Mode = 'attract' | 'playing' | 'paused' | 'ended'
-export type Hint = 'move' | 'look' | 'jump' | 'dash' | 'cores'
+export type Mode = 'attract' | 'playing' | 'paused' | 'ended' | 'story'
+export type Hint = 'move' | 'look' | 'flashlight' | 'hide' | 'run' | 'holdbreath'
 export type Compass = { angle: number; distance: number; rise: number }
+
+export type HorrorHud = {
+  battery: number
+  stamina: number
+  heartbeat: number
+  hidden: boolean
+  objectiveKey: string
+  objectiveVars: Record<string, string | number>
+  interactLabel: string | null
+  threat: number
+  diaryCount: number
+  hasKeycard: boolean
+  hasPower: boolean
+  hasOrKey: boolean
+}
 
 export type GameHooks = {
   popup(text: string, screen: { x: number; y: number }, kind: 'score' | 'hurt'): void
   hurt(): void
   hint(hint: Hint | null): void
-  /** The first-run tutorial reached its last step. */
   tutorialDone(): void
   end(run: RunState): void
+  story(titleKey: string, bodyKey: string, onClose: () => void): void
+  subtitle(key: string): void
+  banner(key: string): void
+  hud(state: HorrorHud): void
+  setLang(lang: 'ko' | 'en'): void
+  getLang(): 'ko' | 'en'
 }
 
-/**
- * One playable scene: owns world, physics, player, camera, enemies and the run rules, and
- * translates simulation events into audio, particles and UI hooks. `main.ts` drives it from the
- * fixed-step loop; the UI never reaches inside.
- */
+type Phase = 'intro' | 'keycard' | 'power' | 'diary' | 'orkey' | 'escape'
+
+const BATTERY_SPOTS: [number, number][] = [
+  [-16, -12.5], [-3, -12.5], [3, -12.5], [16, -12], [-6, 4], [6, 4], [-13, 12], [0, 12.5], [15, 10], [-11, -7], [8, -11], [-7, 7],
+]
+
 export class Game {
   mode: Mode = 'attract'
   run: RunState
   reducedMotion = false
+  difficultyHard = false
   private readonly physics: Physics
   private readonly world: World
   private readonly player: Player
   private readonly cam: FollowCamera
-  private readonly cores: Collectibles
-  private readonly drones: Drones
-  private readonly fx = new Effects()
+  private readonly enemy: Enemy
+  private readonly grid: PathGrid
   private simTime = 0
   private time = 0
+  private battery = 100
+  private stamina = 100
+  private heartbeat = 62
+  private flashlightOn = true
+  private flashlight!: THREE.SpotLight
+  private flashTarget = new THREE.Object3D()
+  private ambientBoost!: THREE.PointLight
+  private phase: Phase = 'intro'
+  private diaryCount = 0
+  private hasKeycard = false
+  private hasPower = false
+  private hasOrKey = false
+  private hidden: HideSpot | null = null
+  private hiddenId: string | null = null
+  private breathHold = 0
+  private sprintExhausted = false
+  private stepTimer = 0
+  private heartTimer = 0
+  private whisperTimer = 20
+  private idleTimer = 0
+  private chaseActive = false
   private tutorial: Hint | null = null
   private tutorialLook = 0
   private tutorialStart = new THREE.Vector3()
-  private readonly down = new RAPIER.Ray({ x: 0, y: 0, z: 0 }, { x: 0, y: -1, z: 0 })
+  private picked = new Set<string>()
+  private pickupMeshes = new Map<string, THREE.Object3D>()
+  private batteries: { pos: THREE.Vector3; mesh: THREE.Object3D; taken: boolean }[] = []
+  private threatLevel = 0
 
   constructor(
     private readonly renderer: Renderer,
@@ -56,231 +98,551 @@ export class Game {
     private readonly audio: Audio,
     private readonly hooks: GameHooks,
   ) {
-    this.physics = new Physics(CONFIG.player.gravity)
-    this.world = new World(this.physics, renderer.shadowMapSize)
-    this.player = new Player(this.physics, this.world.spawn, this.world.movers)
-    this.cam = new FollowCamera(this.physics, this.player.collider)
-    this.cores = new Collectibles(this.world.coreSpots)
-    this.drones = new Drones(this.physics, this.world.droneRoutes)
-    this.world.scene.add(this.player.root, this.player.shadowMesh, this.cores.group, this.drones.group, this.fx.mesh)
-    this.run = createRun(this.cores.total)
-    this.cam.reset(this.world.spawn, 0.6)
+    this.physics = new Physics(-22)
+    this.world = new World(this.physics)
+    this.player = new Player(this.physics, this.world.spawn.clone())
+    this.cam = new FollowCamera(this.physics)
+    this.grid = new PathGrid(this.world)
+    this.enemy = new Enemy(this.world, this.grid)
+    this.enemy.difficultyHard = false
+    this.run = createRun(3)
+    this.setupLightsAndPickups()
+    this.world.scene.add(this.player.root, this.enemy.group, this.flashTarget)
+    this.cam.reset(this.world.spawn, 0)
+    this.cam.yaw = 0
   }
 
-  get camera(): THREE.PerspectiveCamera {
-    return this.cam.camera
+  private setupLightsAndPickups(): void {
+    // Flashlight spotlight attached ahead of camera
+    this.flashlight = new THREE.SpotLight(0xffe6b8, 60, 26, 0.42, 0.55, 1.4)
+    this.flashlight.castShadow = true
+    this.flashlight.shadow.mapSize.set(1024, 1024)
+    this.flashlight.shadow.bias = -0.0004
+    this.world.scene.add(this.flashlight, this.flashlight.target)
+    this.ambientBoost = new THREE.PointLight(0x8899aa, 0.35, 7, 1.8)
+    this.world.scene.add(this.ambientBoost)
+
+    const mkPickup = (pos: THREE.Vector3, color: string, emissive: string, kind: string): THREE.Object3D => {
+      const g = new THREE.Group()
+      let mesh: THREE.Mesh
+      if (kind === 'keycard') {
+        mesh = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.22, 0.03), new THREE.MeshStandardMaterial({ color: 0xd8d4c4, roughness: 0.4, emissive: 0x333322 }))
+      } else if (kind === 'orkey') {
+        mesh = new THREE.Mesh(new THREE.TorusGeometry(0.09, 0.03, 8, 16), new THREE.MeshStandardMaterial({ color: 0xc9a86a, metalness: 0.8, roughness: 0.3, emissive: 0x332200 }))
+        const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.3), new THREE.MeshStandardMaterial({ color: 0xc9a86a, metalness: 0.8, roughness: 0.3 }))
+        shaft.position.y = -0.18
+        g.add(shaft)
+      } else if (kind === 'battery') {
+        mesh = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 0.22, 12), new THREE.MeshStandardMaterial({ color: 0x3a7d44, roughness: 0.4, emissive: 0x113311 }))
+        const tip = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.05), new THREE.MeshStandardMaterial({ color: 0xc0c0c0, metalness: 0.8 }))
+        tip.position.y = 0.13
+        g.add(tip)
+      } else {
+        mesh = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.05, 0.26), new THREE.MeshStandardMaterial({ color: 0xb8b0a0, roughness: 0.9, emissive: 0x222211 }))
+      }
+      void color; void emissive
+      g.add(mesh)
+      g.position.copy(pos)
+      this.world.scene.add(g)
+      return g
+    }
+    for (const it of this.world.interactables) {
+      if (it.kind === 'power' || it.kind === 'elevator') {
+        const panel = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.7, 0.15), new THREE.MeshStandardMaterial({ color: it.kind === 'power' ? 0x5a3a2a : 0x4a5a5c, roughness: 0.5, metalness: 0.4, emissive: it.kind === 'power' ? 0x220a00 : 0x001111 }))
+        panel.position.copy(it.pos).setY(1.4)
+        panel.rotation.y = it.kind === 'power' ? -Math.PI / 2 : -Math.PI / 2
+        this.world.scene.add(panel)
+        this.pickupMeshes.set(it.id, panel)
+      } else {
+        const m = mkPickup(it.pos.clone().setY(1.0), '#ffffff', '#ffffff', it.kind)
+        this.pickupMeshes.set(it.id, m)
+      }
+    }
+    for (const [x, z] of BATTERY_SPOTS) {
+      const pos = new THREE.Vector3(x, 1.0, z)
+      const mesh = mkPickup(pos, '#3a7d44', '#113311', 'battery')
+      this.batteries.push({ pos, mesh, taken: false })
+    }
   }
 
-  /** Begin (or restart) a run. `tutorial` shows first-time control hints. */
+  get camera(): THREE.PerspectiveCamera { return this.cam.camera }
+
+  setDifficulty(hard: boolean): void {
+    this.difficultyHard = hard
+    this.enemy.difficultyHard = hard
+  }
+
   start(tutorial: boolean): void {
     tuning.activate('run')
-    this.cores.reset()
-    this.fx.clear()
-    this.player.teleport(this.world.spawn)
+    this.battery = this.difficultyHard ? 70 : 100
+    this.stamina = 100
+    this.heartbeat = 62
+    this.flashlightOn = true
+    this.phase = 'intro'
+    this.diaryCount = 0
+    this.hasKeycard = false; this.hasPower = false; this.hasOrKey = false
+    this.hidden = null; this.hiddenId = null
+    this.breathHold = 0; this.sprintExhausted = false
+    this.chaseActive = false; this.threatLevel = 0
+    this.picked.clear()
+    for (const b of this.batteries) { b.taken = false; b.mesh.visible = true }
+    for (const [, m] of this.pickupMeshes) m.visible = true
+    this.enemy.state = 'dormant'
+    this.enemy.group.visible = false
+    this.enemy.hideMemory.clear()
+    this.player.teleport(this.world.spawn.clone())
     this.player.facing = 0
-    this.cam.pitch = 0.42
     this.cam.reset(this.world.spawn, 0)
-    this.run = { ...createRun(this.cores.total), unranked: tuning.unranked }
+    this.cam.yaw = 0; this.cam.pitch = 0
+    this.run = { ...createRun(3), unranked: tuning.unranked }
+    if (this.difficultyHard) this.run.timeLeft = Math.max(300, this.run.timeLeft - 180)
     this.mode = 'playing'
-    this.input.endFrame()
-    this.input.takeLook()
+    this.input.endFrame(); this.input.takeLook()
     this.tutorial = tutorial ? 'move' : null
     this.tutorialLook = 0
     this.tutorialStart.copy(this.world.spawn)
     this.hooks.hint(this.tutorial)
+    this.audio.setDrone(0.25)
+    // intro story pauses gameplay briefly
+    this.mode = 'story'
+    this.hooks.story('story.intro.title', 'story.intro.body', () => {
+      this.mode = 'playing'
+      this.input.lockPointer()
+    })
   }
 
-  pause(): void {
-    if (this.mode === 'playing') this.mode = 'paused'
-  }
-
+  pause(): void { if (this.mode === 'playing') this.mode = 'paused' }
   resume(): void {
     if (this.mode !== 'paused') return
     this.mode = 'playing'
-    this.input.endFrame()
-    this.input.takeLook()
+    this.input.endFrame(); this.input.takeLook()
   }
-
-  toTitle(): void {
-    this.mode = 'attract'
-    this.hooks.hint(null)
-  }
+  toTitle(): void { this.mode = 'attract'; this.hooks.hint(null); this.audio.setDrone(0.15) }
 
   setQuality(quality: Quality): void {
     this.renderer.applyQuality(quality)
     const size = this.renderer.shadowMapSize
-    const shadow = this.world.sun.shadow
-    shadow.map?.dispose()
-    shadow.map = null
-    shadow.mapSize.set(size, size)
-    // Shadow support is compiled into shaders: recompile after toggling shadows at runtime.
+    this.flashlight.shadow.mapSize.set(size, size)
+    if (this.flashlight.shadow.map) { this.flashlight.shadow.map.dispose(); this.flashlight.shadow.map = null }
     this.world.scene.traverse(obj => {
       const material = (obj as THREE.Mesh).material
       for (const m of Array.isArray(material) ? material : material ? [material] : []) m.needsUpdate = true
     })
   }
 
+  private currentObjective(): { key: string; vars: Record<string, string | number> } {
+    switch (this.phase) {
+      case 'intro': return { key: 'objective.intro', vars: {} }
+      case 'keycard': return { key: 'objective.keycard', vars: {} }
+      case 'power': return { key: 'objective.power', vars: {} }
+      case 'diary': return { key: 'objective.diary1', vars: { n: this.diaryCount } }
+      case 'orkey': return { key: 'objective.key', vars: {} }
+      case 'escape': return { key: 'objective.escape', vars: {} }
+    }
+  }
+
+  private nearestInteract(): Interactable | null {
+    const pos = this.player.position
+    let best: Interactable | null = null; let bestD = Infinity
+    for (const it of this.world.interactables) {
+      if (this.picked.has(it.id)) continue
+      const d = Math.hypot(pos.x - it.pos.x, pos.z - it.pos.z)
+      if (d < it.radius && d < bestD) { best = it; bestD = d }
+    }
+    return best
+  }
+
+  private nearestHide(): HideSpot | null {
+    const pos = this.player.position
+    let best: HideSpot | null = null; let bestD = Infinity
+    for (const h of this.world.hideSpots) {
+      const d = Math.hypot(pos.x - h.pos.x, pos.z - h.pos.z)
+      if (d < 1.9 && d < bestD) { best = h; bestD = d }
+    }
+    return best
+  }
+
+  private nearestBattery(): { pos: THREE.Vector3; mesh: THREE.Object3D; taken: boolean } | null {
+    const pos = this.player.position
+    for (const b of this.batteries) {
+      if (!b.taken && Math.hypot(pos.x - b.pos.x, pos.z - b.pos.z) < 1.6) return b
+    }
+    return null
+  }
+
+  private showStory(titleKey: string, bodyKey: string, after?: () => void): void {
+    this.mode = 'story'
+    this.input.unlockPointer()
+    this.hooks.story(titleKey, bodyKey, () => {
+      this.mode = 'playing'
+      this.input.lockPointer()
+      after?.()
+    })
+  }
+
+  private collectDiary(kind: string): void {
+    const res = collect(this.run)
+    this.run = { ...res.state, phase: 'playing' }
+    this.diaryCount++
+    this.audio.play('paper')
+    const titleKey = kind === 'diary1' ? 'story.diary1.title' : kind === 'diary2' ? 'story.diary2.title' : 'story.diary3.title'
+    const bodyKey = kind === 'diary1' ? 'story.diary1.body' : kind === 'diary2' ? 'story.diary2.body' : 'story.diary3.body'
+    this.showStory(titleKey, bodyKey, () => {
+      if (this.diaryCount >= 3 && this.phase === 'diary') this.phase = 'orkey'
+    })
+  }
+
+  private doInteract(): void {
+    if (this.hidden) {
+      const spot = this.hidden
+      this.hidden = null; this.hiddenId = null
+      // Step out in front of the hiding place so the player is not stuck inside its collider.
+      const fwdX = -Math.sin(spot.yaw), fwdZ = -Math.cos(spot.yaw)
+      this.player.teleport(new THREE.Vector3(spot.pos.x - fwdX * 1.1, 1.05, spot.pos.z - fwdZ * 1.1))
+      this.audio.play('door')
+      return
+    }
+    // batteries first (silent-ish)
+    const bat = this.nearestBattery()
+    if (bat) {
+      bat.taken = true; bat.mesh.visible = false
+      this.battery = Math.min(100, this.battery + 55)
+      this.audio.play('battery')
+      return
+    }
+    const hide = this.nearestHide()
+    const it = this.nearestInteract()
+    // prefer hide spots when very close and no story item nearer
+    if (hide && (!it || Math.hypot(this.player.position.x - hide.pos.x, this.player.position.z - hide.pos.z) < 1.2)) {
+      this.hidden = hide; this.hiddenId = hide.id
+      this.player.teleport(new THREE.Vector3(hide.pos.x, 1.05, hide.pos.z))
+      this.cam.yaw = hide.yaw
+      this.enemy.notePlayerHid(hide.id, hide.pos)
+      this.audio.play('door')
+      this.hooks.subtitle('subtitle.door')
+      if (this.enemy.hideMemory.get(hide.id)! >= 2) {
+        this.hooks.banner('banner.learned')
+      }
+      return
+    }
+    if (!it) return
+    if (this.picked.has(it.id)) return
+    this.picked.add(it.id)
+    const mesh = this.pickupMeshes.get(it.id)
+    if (mesh && it.kind !== 'power' && it.kind !== 'elevator') mesh.visible = false
+
+    switch (it.kind) {
+      case 'keycard':
+        this.hasKeycard = true; this.phase = 'power'
+        this.audio.play('key')
+        this.showStory('story.keycard.title', 'story.keycard.body')
+        break
+      case 'power':
+        if (!this.hasKeycard) { this.audio.play('locked'); this.picked.delete(it.id); return }
+        this.hasPower = true; this.phase = 'diary'
+        this.audio.play('power')
+        this.enemy.wake()
+        this.hooks.banner('banner.power')
+        this.showStory('story.power.title', 'story.power.body', () => {
+          this.audio.play('stinger')
+          this.cam.addShake(0.5)
+        })
+        break
+      case 'diary1': case 'diary2': case 'diary3':
+        this.collectDiary(it.kind)
+        break
+      case 'orkey':
+        this.hasOrKey = true; this.phase = 'escape'
+        this.audio.play('key')
+        this.showStory('story.key.title', 'story.key.body', () => {
+          this.audio.play('whisper')
+          this.hooks.subtitle('subtitle.whisper')
+        })
+        break
+      case 'elevator':
+        if (!this.hasOrKey) { this.audio.play('locked'); this.picked.delete(it.id); return }
+        this.audio.play('elevator')
+        this.run = markWon(this.run)
+        this.mode = 'ended'
+        this.audio.play('win')
+        this.audio.setDrone(0.1)
+        this.hooks.end(this.run)
+        break
+    }
+  }
+
+  private onCaught(): void {
+    this.run = markCaught(this.run)
+    this.mode = 'ended'
+    this.audio.play('caught')
+    this.audio.play('scream')
+    this.audio.setDrone(0)
+    this.cam.addShake(1)
+    this.hooks.hurt()
+    this.hooks.banner('banner.caught')
+    window.setTimeout(() => this.hooks.end(this.run), 700)
+  }
+
   step(dt: number): void {
     this.simTime += dt
-    // Presses are always consumed so a jump pressed in a menu never fires on resume.
-    const jumpPressed = this.input.consume('jump')
-    const dashPressed = this.input.consume('dash')
     const playing = this.mode === 'playing'
-    const rage = playing && this.run.timeLeft <= CONFIG.drones.rageAt
-
-    this.world.stepMovers(this.simTime)
-    const events: PlayerEvent[] = []
-    if (playing) {
-      this.player.step(
-        dt,
-        {
-          moveX: this.input.move.x,
-          moveY: this.input.move.y,
-          sprint: this.input.held('sprint'),
-          jumpPressed,
-          jumpHeld: this.input.held('jump'),
-          dashPressed,
-        },
-        this.cam.yaw,
-        events,
-      )
-    }
-    this.drones.step(dt, rage)
-    this.physics.step(dt)
+    // consume presses always so menus don't leak
+    const interactPressed = this.input.consume('interact')
+    const flashPressed = this.input.consume('flashlight')
     if (!playing) return
-    this.run.unranked ||= tuning.unranked
-
-    const pos = this.player.position
-    for (const e of events) this.onPlayerEvent(e, pos)
-
-    for (const at of this.cores.collect(pos, CONFIG.player.radius + 0.75)) {
-      const result = collect(this.run)
-      this.run = result.state
-      this.audio.play('pickup')
-      this.fx.burst(at, '#ffd35c', 26, 7)
-      const combo = this.run.combo > 1 ? `  ×${this.run.combo}` : ''
-      this.hooks.popup(`+${result.points}${combo}`, this.project(at), 'score')
-      if (this.tutorial === 'cores') {
-        this.advanceTutorial(null)
-        this.hooks.tutorialDone()
-      }
-    }
-
-    const hitFrom = this.drones.hits(pos, CONFIG.player.radius)[0]
-    if (hitFrom) {
-      const result = damage(this.run)
-      if (result.hurt) {
-        this.run = result.state
-        this.player.knockback(hitFrom)
-        this.onHurt(pos)
-      }
-    }
-
-    if (pos.y < CONFIG.run.killY) {
-      this.run = damage(this.run, true).state
-      this.onHurt(pos)
-      if (this.run.phase === 'playing') {
-        this.player.teleport(this.player.safe)
-        this.cam.reset(this.player.safe)
-      }
-    }
 
     this.run = tick(this.run, dt)
-    this.updateTutorial(pos)
     if (this.run.phase !== 'playing') {
       this.mode = 'ended'
-      this.hooks.hint(null)
-      this.audio.play(this.run.phase === 'won' ? 'win' : 'lose')
-      if (this.run.phase === 'won') this.fx.burst(pos.clone().setY(pos.y + 1), '#7ef9ff', 60, 10)
+      this.audio.play('lose')
       this.hooks.end(this.run)
+      return
     }
+
+    // flashlight toggle (blocked when battery empty)
+    if (flashPressed) {
+      if (this.battery > 0) {
+        this.flashlightOn = !this.flashlightOn
+        this.audio.play('flashlight')
+      } else {
+        this.audio.play('locked')
+        this.flashlightOn = false
+      }
+    }
+    if (this.flashlightOn && this.battery > 0) {
+      this.battery = Math.max(0, this.battery - dt * (this.difficultyHard ? 1.15 : 0.85))
+      if (this.battery <= 0) this.flashlightOn = false
+    }
+
+    const crouchHeld = this.input.held('crouch')
+    const sprintHeld = this.input.held('sprint')
+    const moveLen = Math.hypot(this.input.move.x, this.input.move.y)
+    const sprinting = sprintHeld && !crouchHeld && !this.sprintExhausted && moveLen > 0.1 && !this.hidden
+    if (sprinting) {
+      this.stamina = Math.max(0, this.stamina - dt * 22)
+      if (this.stamina <= 0) this.sprintExhausted = true
+    } else {
+      this.stamina = Math.min(100, this.stamina + dt * 14)
+      if (this.stamina > 25) this.sprintExhausted = false
+    }
+    const effectiveSprint = sprinting && this.stamina > 0
+
+    // breath holding while hidden + crouch
+    if (this.hidden && crouchHeld) {
+      this.breathHold = Math.min(6, this.breathHold + dt)
+    } else {
+      this.breathHold = Math.max(0, this.breathHold - dt * 1.5)
+    }
+    const holdingBreath = this.hidden && crouchHeld && this.breathHold < 5.5
+
+    const events: PlayerEvent[] = []
+    if (!this.hidden) {
+      this.player.step(dt, {
+        moveX: this.input.move.x, moveY: this.input.move.y,
+        sprint: effectiveSprint, crouch: crouchHeld,
+        jumpPressed: false, jumpHeld: false, dashPressed: false,
+      }, this.cam.yaw, events)
+    } else {
+      // hidden: frozen in place, only look around
+      this.player.velocity.set(0, 0, 0)
+    }
+    this.physics.step(dt)
+
+    // player footstep sounds + noise to enemy
+    const speed = this.hidden ? 0 : this.player.speed
+    this.stepTimer -= dt
+    if (speed > 0.4 && this.stepTimer <= 0) {
+      const running = effectiveSprint
+      this.stepTimer = running ? 0.34 : crouchHeld ? 0.55 : 0.46
+      this.audio.play(running ? 'stepRun' : 'stepWalk')
+      const loud = running ? 1 : crouchHeld ? 0.18 : 0.5
+      this.enemy.hearNoise(this.player.position, loud)
+    }
+
+    // heartbeat / breathing by threat
+    const enemyPos = this.enemy.position
+    const distE = this.enemy.state === 'dormant' ? 99 : Math.hypot(this.player.position.x - enemyPos.x, this.player.position.z - enemyPos.z)
+    const chase = this.enemy.state === 'chase'
+    this.threatLevel = THREE.MathUtils.clamp(1 - distE / 18, 0, 1)
+    if (chase) this.threatLevel = Math.max(this.threatLevel, 0.85)
+    if (this.hidden) this.threatLevel = Math.max(this.threatLevel, distE < 4 ? 0.9 : 0.3)
+    const targetHeart = 58 + this.threatLevel * 95 + (this.breathHold > 3 ? 18 : 0)
+    this.heartbeat += (targetHeart - this.heartbeat) * Math.min(1, dt * 2.5)
+    this.heartTimer -= dt
+    if (this.heartTimer <= 0 && this.threatLevel > 0.25) {
+      this.heartTimer = 60 / this.heartbeat
+      this.audio.play('heartbeat')
+    }
+    // breathing sounds when not holding breath
+    this.idleTimer -= dt
+    if (this.idleTimer <= 0) {
+      this.idleTimer = holdingBreath ? 2.5 : 1.8
+      if (!holdingBreath) this.audio.play(this.threatLevel > 0.5 ? 'breathOut' : 'breathIn')
+    }
+    this.audio.setDrone(0.2 + this.threatLevel * 0.65 + (chase ? 0.25 : 0))
+
+    // enemy
+    this.enemy.step(dt, this.player.position, !!this.hidden, this.hiddenId, {
+      onCaught: () => this.onCaught(),
+      onChaseStart: () => {
+        if (!this.chaseActive) {
+          this.chaseActive = true
+          this.audio.play('stinger')
+          this.hooks.banner('banner.chase')
+          this.hooks.subtitle('subtitle.footsteps')
+          this.cam.addShake(0.4)
+          if (this.tutorial) { this.hooks.hint('run') }
+        }
+      },
+      onChaseEnd: () => { this.chaseActive = false; if (this.tutorial === 'run') this.hooks.hint(null) },
+      onLearned: (id) => { void id },
+      onStep: (vol) => {
+        if (vol > 0.08) this.audio.play('enemyStep')
+        if (vol > 0.55 && Math.random() < 0.3) this.hooks.subtitle('subtitle.footsteps')
+        if (vol > 0.8) this.hooks.subtitle('subtitle.enemyNear')
+      },
+      onWhisper: () => { this.audio.play('whisper'); this.hooks.subtitle('subtitle.whisper') },
+    })
+    if (this.mode === 'ended') return
+
+    // ambient random events (pacing: quiet then dread)
+    this.whisperTimer -= dt
+    if (this.whisperTimer <= 0) {
+      this.whisperTimer = 16 + Math.random() * 18
+      const roll = Math.random()
+      if (roll < 0.4) { this.audio.play('radio'); this.hooks.subtitle('subtitle.radio') }
+      else if (roll < 0.7) { this.audio.play('whisper'); this.hooks.subtitle('subtitle.whisper') }
+      else { this.audio.play('door'); this.hooks.subtitle('subtitle.door') }
+    }
+
+    // interactions
+    if (interactPressed) this.doInteract()
+
+    // tutorial progression
+    this.updateTutorial()
+
+    // intro -> keycard objective once player moves a bit
+    if (this.phase === 'intro' && this.player.position.distanceTo(this.tutorialStart) > 1) this.phase = 'keycard'
+
+    // HUD push (throttled by render loop reading hudState)
+    this.pushHud()
+  }
+
+  private updateTutorial(): void {
+    if (!this.tutorial) return
+    const pos = this.player.position
+    if (this.tutorial === 'move' && pos.distanceTo(this.tutorialStart) > 2.5) {
+      this.tutorial = this.input.method === 'touch' ? 'flashlight' : 'look'
+      this.tutorialLook = 0
+      this.hooks.hint(this.tutorial)
+    } else if (this.tutorial === 'look') {
+      // look measured in render via takeLook accumulation — handled in render()
+    } else if (this.tutorial === 'flashlight') {
+      this.tutorial = 'hide'
+      this.hooks.hint(this.tutorial)
+      this.hooks.tutorialDone()
+    }
+  }
+
+  private pushHud(): void {
+    const obj = this.currentObjective()
+    let interactLabel: string | null = null
+    if (this.hidden) interactLabel = 'interact.exit'
+    else if (this.nearestBattery()) interactLabel = 'interact.battery'
+    else {
+      const it = this.nearestInteract()
+      if (it) interactLabel = it.labelKey
+      else if (this.nearestHide()) interactLabel = 'interact.hide'
+    }
+    this.hooks.hud({
+      battery: this.battery,
+      stamina: this.stamina,
+      heartbeat: this.heartbeat,
+      hidden: !!this.hidden,
+      objectiveKey: obj.key,
+      objectiveVars: obj.vars,
+      interactLabel,
+      threat: this.threatLevel,
+      diaryCount: this.diaryCount,
+      hasKeycard: this.hasKeycard,
+      hasPower: this.hasPower,
+      hasOrKey: this.hasOrKey,
+    })
   }
 
   render(alpha: number, frameSeconds: number): void {
     this.time += frameSeconds
     this.physics.sync(alpha)
-    const target = this.player.root.position
+    const target = this.player.position
+
     if (this.mode === 'attract') {
-      // Slow establishing orbit around the archipelago; the title menu sits on the left third.
-      const t = this.time * 0.045 + 0.9
-      const cam = this.cam.camera
-      cam.position.set(Math.sin(t) * 34, 15 + Math.sin(this.time * 0.2) * 1.5, -8 + Math.cos(t) * 34)
-      cam.lookAt(Math.sin(t + 1.9) * 6, 3, -8 + Math.cos(t + 1.9) * 6)
+      // slow dread pan across the dark corridor for the title backdrop
+      const t = this.time * 0.06
+      this.cam.camera.position.set(-13 + Math.sin(t) * 1.2, 1.6, 9 + Math.cos(t * 0.7) * 1.5)
+      this.cam.camera.lookAt(-6 + Math.sin(t + 1) * 4, 1.4, -2)
+      this.cam.camera.fov = 68
+      this.cam.camera.updateProjectionMatrix()
     } else {
-      const look = this.mode === 'playing' ? this.input.takeLook() : { x: 0, y: 0 }
+      const look = (this.mode === 'playing') ? this.input.takeLook() : { x: 0, y: 0 }
       if (this.mode === 'playing' && this.tutorial === 'look') {
-        // Measure total movement, so slow input and high refresh rates can complete the hint.
         this.tutorialLook += Math.abs(look.x) + Math.abs(look.y)
-        if (this.tutorialLook > 0.05) this.advanceTutorial('jump')
+        if (this.tutorialLook > 0.06) {
+          this.tutorial = 'flashlight'
+          this.hooks.hint(this.tutorial)
+        }
       }
-      this.cam.update(target, look, frameSeconds, false, this.reducedMotion)
+      const speed = this.mode === 'playing' ? this.player.speed : 0
+      const crouching = this.mode === 'playing' && this.input.held('crouch')
+      this.cam.update(target, look, frameSeconds, false, this.reducedMotion, speed, crouching || !!this.hidden)
     }
-    this.player.animate(frameSeconds, this.time, this.run.invulnerable > 0 && this.mode === 'playing', this.groundBelow(target))
-    this.cores.animate(frameSeconds)
-    this.drones.animate(frameSeconds, this.mode === 'playing' && this.run.timeLeft <= CONFIG.drones.rageAt)
-    this.fx.update(frameSeconds)
-    this.world.update(frameSeconds, target)
+
+    // flashlight follows camera
+    const flicker = this.battery < 18 && this.flashlightOn ? (Math.random() < 0.12 ? 0.25 : 1) : 1
+    const intensity = this.flashlightOn && this.battery > 0 ? 34 * flicker : 0
+    this.flashlight.intensity += (intensity - this.flashlight.intensity) * Math.min(1, frameSeconds * 14)
+    const camPos = this.cam.camera.position
+    const dir = new THREE.Vector3()
+    this.cam.camera.getWorldDirection(dir)
+    this.flashlight.position.copy(camPos).addScaledVector(dir, 0.25)
+    this.flashlight.position.y -= 0.12
+    this.flashTarget.position.copy(camPos).addScaledVector(dir, 12)
+    this.flashlight.target = this.flashTarget
+    this.ambientBoost.position.copy(target).setY(1.8)
+    this.ambientBoost.intensity = this.flashlightOn ? 0.22 : 0.5
+
+    // pickup bob/spin
+    for (const [, m] of this.pickupMeshes) {
+      if (m.visible) { m.rotation.y += frameSeconds * 0.8; m.position.y += Math.sin(this.time * 2 + m.position.x) * 0.0006 }
+    }
+    for (const b of this.batteries) if (!b.taken) b.mesh.rotation.y += frameSeconds * 1.2
+
+    this.enemy.animate(frameSeconds)
+    this.world.update(frameSeconds)
     this.renderer.render(this.world.scene, this.cam.camera)
   }
 
-  /** Direction to the nearest remaining core relative to the camera (HUD compass). */
   compass(): Compass | null {
-    const pos = this.player.root.position
-    let best: THREE.Vector3 | undefined
-    let bestD = Infinity
-    for (const c of this.cores.remaining()) {
-      const d = c.distanceToSquared(pos)
-      if (d < bestD) {
-        bestD = d
-        best = c
-      }
-    }
-    if (!best) return null
-    const toCore = Math.atan2(-(best.x - pos.x), -(best.z - pos.z))
-    let angle = toCore - this.cam.yaw
+    const obj = this.currentObjective()
+    const targetPos = this.objectivePos(obj.key)
+    if (!targetPos) return null
+    const pos = this.player.position
+    const toObj = Math.atan2(-(targetPos.x - pos.x), -(targetPos.z - pos.z))
+    let angle = toObj - this.cam.yaw
     angle = Math.atan2(Math.sin(angle), Math.cos(angle))
-    return { angle, distance: Math.sqrt(bestD), rise: best.y - pos.y }
+    return { angle, distance: Math.hypot(targetPos.x - pos.x, targetPos.z - pos.z), rise: 0 }
   }
 
-  private onPlayerEvent(e: PlayerEvent, pos: THREE.Vector3): void {
-    const feet = pos.clone().setY(pos.y - CONFIG.player.halfHeight - CONFIG.player.radius)
-    if (e.type === 'jump') {
-      this.audio.play('jump')
-      this.fx.puff(feet, 0.3)
-      if (this.tutorial === 'jump') this.advanceTutorial('dash')
-    } else if (e.type === 'land') {
-      this.audio.play('land')
-      this.fx.puff(feet, e.impact)
-      if (e.impact > 0.5) this.cam.addShake(e.impact * 0.5)
-    } else if (e.type === 'dash') {
-      this.audio.play('dash')
-      this.fx.burst(pos, '#7ef9ff', 10, 3)
-      if (this.tutorial === 'dash') this.advanceTutorial('cores')
+  private objectivePos(key: string): THREE.Vector3 | null {
+    const byKind = (kind: string) => this.world.interactables.find(i => i.kind === kind && !this.picked.has(i.id))?.pos ?? null
+    switch (key) {
+      case 'objective.intro': return new THREE.Vector3(-6, 1, -12.8)
+      case 'objective.keycard': return byKind('keycard')
+      case 'objective.power': return byKind('power')
+      case 'objective.diary1': return byKind('diary1') ?? byKind('diary2') ?? byKind('diary3')
+      case 'objective.key': return byKind('orkey')
+      case 'objective.escape': return this.world.interactables.find(i => i.kind === 'elevator')?.pos ?? null
+      default: return null
     }
-  }
-
-  private onHurt(pos: THREE.Vector3): void {
-    this.audio.play('hurt')
-    this.cam.addShake(0.8)
-    this.fx.burst(pos, '#ff4d6d', 30, 8)
-    this.hooks.hurt()
-    this.hooks.popup(`-1`, this.project(pos.clone().setY(pos.y + 1)), 'hurt')
-  }
-
-  private updateTutorial(pos: THREE.Vector3): void {
-    if (this.tutorial === 'move' && pos.distanceTo(this.tutorialStart) > 2.5) this.advanceTutorial(this.input.method === 'touch' ? 'jump' : 'look')
-  }
-
-  private advanceTutorial(next: Hint | null): void {
-    this.tutorial = next
-    this.tutorialLook = 0
-    this.hooks.hint(next)
-  }
-
-  private groundBelow(p: THREE.Vector3): number | null {
-    this.down.origin = { x: p.x, y: p.y, z: p.z }
-    const hit = this.physics.world.castRay(this.down, 30, true, undefined, undefined, this.player.collider)
-    return hit ? p.y - hit.timeOfImpact : null
   }
 
   project(world: THREE.Vector3): { x: number; y: number } {

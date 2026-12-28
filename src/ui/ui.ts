@@ -1,12 +1,11 @@
 import type { Audio } from '../engine/audio'
 import type { I18n } from '../engine/i18n'
 import type { Input } from '../engine/input'
-import { insertScore, type Locale, type Quality, type SaveData, type SaveStore } from '../engine/save'
-import { CONFIG } from '../game/config'
-import type { Compass, Hint } from '../game/game'
+import { insertScore, type Difficulty, type Locale, type Quality, type SaveData, type SaveStore } from '../engine/save'
+import type { Compass, Hint, HorrorHud } from '../game/game'
 import { formatClock, stars, type RunState } from '../game/rules'
 
-export type Screen = 'boot' | 'title' | 'hud' | 'pause' | 'settings' | 'leaderboard' | 'results'
+export type Screen = 'boot' | 'title' | 'hud' | 'pause' | 'settings' | 'leaderboard' | 'results' | 'story'
 
 export type UiActions = {
   play(): void
@@ -17,24 +16,15 @@ export type UiActions = {
 }
 
 const ICON = {
-  core: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 1 21 12 12 23 3 12Z" fill="currentColor"/><path d="M12 1 21 12H3Z" fill="#fff" opacity=".35"/></svg>',
-  cell: '<svg viewBox="0 0 20 30" aria-hidden="true"><rect x="6" y="0" width="8" height="4" rx="1.5" fill="currentColor"/><rect x="1.5" y="4" width="17" height="25" rx="4" fill="none" stroke="currentColor" stroke-width="3"/><rect class="fill" x="5" y="8" width="10" height="17" rx="2" fill="currentColor"/></svg>',
-  star: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 3 6.6 7.2.8-5.4 4.9 1.5 7.1L12 17.8 5.7 21.4l1.5-7.1L1.8 9.4 9 8.6Z" fill="currentColor"/></svg>',
   arrow: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 20 20 12 15 4 20Z" fill="currentColor"/></svg>',
   pause: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="4" width="5" height="16" rx="1.5" fill="currentColor"/><rect x="14" y="4" width="5" height="16" rx="1.5" fill="currentColor"/></svg>',
 }
 
-/** Glyphs for control hints, per input method. */
 const GLYPH = {
-  keyboard: { keys: '<kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd>', jump: '<kbd class="wide">Space</kbd>', dash: '<kbd>F</kbd>', select: '<kbd>Enter</kbd>', back: '<kbd>Esc</kbd>' },
-  gamepad: { keys: '<kbd class="round">L</kbd>', stickR: '<kbd class="round">R</kbd>', jump: '<kbd class="round a">A</kbd>', dash: '<kbd class="round x">X</kbd>', select: '<kbd class="round a">A</kbd>', back: '<kbd class="round b">B</kbd>' },
+  keyboard: { keys: '<kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd>', flashlight: '<kbd>F</kbd>', crouch: '<kbd>Ctrl</kbd>', sprint: '<kbd>Shift</kbd>', hide: '<kbd>E</kbd>', select: '<kbd>Enter</kbd>', back: '<kbd>Esc</kbd>' },
+  gamepad: { keys: '<kbd class="round">L</kbd>', stickR: '<kbd class="round">R</kbd>', flashlight: '<kbd class="round y">Y</kbd>', crouch: '<kbd class="round">LB</kbd>', sprint: '<kbd class="round">RB</kbd>', hide: '<kbd class="round x">X</kbd>', select: '<kbd class="round a">A</kbd>', back: '<kbd class="round b">B</kbd>' },
 }
 
-/**
- * DOM game UI: title, HUD, pause, settings, results and leaderboard as HTML/CSS layered over the
- * canvas. Every screen is keyboard-, gamepad- and touch-navigable; text comes from i18n keys and
- * re-renders on language change.
- */
 export class Ui {
   screen: Screen = 'boot'
   private readonly root: HTMLElement
@@ -44,8 +34,10 @@ export class Ui {
   private navRepeat = 0
   private lastRun?: RunState
   private savedRank = -1
-  private stormShown = false
   private lastMethod = ''
+  private subtitleTimer = 0
+  private storyClose: (() => void) | null = null
+  private lastHud: HorrorHud | null = null
 
   constructor(
     private readonly i18n: I18n,
@@ -67,14 +59,11 @@ export class Ui {
     this.refreshSettings()
   }
 
-  // ─── screens ────────────────────────────────────────────────────────────
-
   show(screen: Screen): void {
     this.stack.length = 0
     this.setScreen(screen)
   }
 
-  /** Open an overlay screen (settings, leaderboard) that returns to the current one on Back. */
   push(screen: Screen): void {
     this.stack.push(this.screen)
     this.setScreen(screen)
@@ -89,15 +78,13 @@ export class Ui {
   private setScreen(screen: Screen): void {
     this.screen = screen
     for (const el of this.root.querySelectorAll<HTMLElement>('[data-screen]')) {
-      const active = el.dataset.screen === screen || (el.dataset.screen === 'hud' && (screen === 'pause' || screen === 'results' || (screen === 'settings' && this.stack.includes('pause'))))
+      const active = el.dataset.screen === screen || (el.dataset.screen === 'hud' && (screen === 'pause' || screen === 'results' || screen === 'story' || (screen === 'settings' && this.stack.includes('pause'))))
       el.classList.toggle('is-active', active)
       el.setAttribute('aria-hidden', String(!active))
     }
     this.root.dataset.activeScreen = screen
     if (screen === 'title') this.renderBest()
     if (screen === 'leaderboard') this.renderLeaderboard()
-    if (screen === 'hud') this.stormShown = false
-    // Focus the first control so keyboard and gamepad players can act immediately.
     requestAnimationFrame(() => {
       const first = this.navItems()[0]
       if (first && this.input.method !== 'touch') first.focus({ preventScroll: true })
@@ -112,57 +99,81 @@ export class Ui {
 
   // ─── HUD ────────────────────────────────────────────────────────────────
 
-  updateHud(run: RunState, compass: Compass | null): void {
-    this.set('cores', `${run.collected}<small>/${run.total}</small>`)
-    this.set('score', run.score.toLocaleString(this.i18n.locale))
-    this.set('clock', formatClock(run.timeLeft))
-    const low = run.timeLeft <= CONFIG.drones.rageAt
-    this.q('.hud-clock').classList.toggle('is-low', low)
-    if (low && !this.stormShown && run.phase === 'playing') {
-      this.stormShown = true
-      this.banner(this.i18n.t('hud.storm'))
+  updateHud(run: RunState, compass: Compass | null, hud: HorrorHud | null): void {
+    void run
+    if (hud) this.lastHud = hud
+    const h = hud ?? this.lastHud
+    if (!h) return
+    // battery
+    this.q<HTMLElement>('.meter-battery i').style.transform = `scaleX(${Math.max(0, h.battery / 100)})`
+    this.q('.meter-battery').classList.toggle('is-low', h.battery < 18)
+    this.q<HTMLElement>('.meter-stamina i').style.transform = `scaleX(${Math.max(0, h.stamina / 100)})`
+    this.q('.hud-heart').textContent = `${Math.round(h.heartbeat)}`
+    this.root.querySelector('.hud-root')?.classList.toggle('is-hidden-state', h.hidden)
+    this.root.querySelector('.vignette')?.classList.toggle('is-threat', h.threat > 0.55)
+    this.set('objective', this.i18n.t(h.objectiveKey, h.objectiveVars))
+    this.set('diary', `${h.diaryCount}/3`)
+    const interactEl = this.q('.hud-interact')
+    if (h.interactLabel) {
+      const label = this.i18n.t(h.interactLabel)
+      const text = this.i18n.t('hud.interact', { label })
+      if (this.set('interact', text)) interactEl.classList.add('is-active')
+      interactEl.classList.add('is-active')
+    } else {
+      interactEl.classList.remove('is-active')
+      this.hudCache.delete('interact')
     }
-    const cells = this.q('.hud-cells')
-    if (cells.childElementCount !== CONFIG.run.lives) {
-      cells.innerHTML = `<span class="hud-cell">${ICON.cell}</span>`.repeat(CONFIG.run.lives)
-    }
-    for (const [i, cell] of this.qa('.hud-cell').entries()) cell.classList.toggle('is-empty', i >= run.lives)
-
-    const combo = this.q('.hud-combo')
-    combo.classList.toggle('is-active', run.combo > 1)
-    if (run.combo > 1) {
-      if (this.set('combo', `×${run.combo}`)) {
-        combo.classList.remove('pop')
-        void combo.offsetWidth
-        combo.classList.add('pop')
-      }
-      this.q<HTMLElement>('.hud-combo-bar i').style.transform = `scaleX(${run.comboTimer / CONFIG.score.comboWindow})`
-    }
-
     const compassEl = this.q<HTMLElement>('.hud-compass')
     compassEl.classList.toggle('is-hidden', !compass)
     if (compass) {
       this.q<HTMLElement>('.hud-compass-arrow').style.transform = `rotate(${-compass.angle}rad)`
       this.set('distance', this.i18n.t('hud.nearest', { m: Math.round(compass.distance) }))
-      compassEl.dataset.rise = compass.rise > 2 ? 'up' : compass.rise < -2 ? 'down' : ''
     }
+    void formatClock
   }
 
   popup(text: string, at: { x: number; y: number }, kind: 'score' | 'hurt'): void {
     const el = document.createElement('div')
     el.className = `popup popup-${kind}`
     el.textContent = text
-    el.style.left = `${at.x}px`
-    el.style.top = `${at.y}px`
+    el.style.left = `${at.x}px`; el.style.top = `${at.y}px`
     this.q('.popups').append(el)
     el.addEventListener('animationend', () => el.remove())
   }
 
   hurt(): void {
     const v = this.q('.hurt-vignette')
-    v.classList.remove('flash')
-    void (v as HTMLElement).offsetWidth
-    v.classList.add('flash')
+    v.classList.remove('flash'); void (v as HTMLElement).offsetWidth; v.classList.add('flash')
+  }
+
+  subtitle(key: string): void {
+    const el = this.q('.subtitle')
+    el.textContent = this.i18n.t(key)
+    el.classList.add('show')
+    window.clearTimeout(this.subtitleTimer)
+    this.subtitleTimer = window.setTimeout(() => el.classList.remove('show'), 3200)
+  }
+
+  banner(key: string): void {
+    const el = this.q('.banner')
+    el.textContent = this.i18n.t(key)
+    el.classList.remove('show'); void (el as HTMLElement).offsetWidth; el.classList.add('show')
+    window.setTimeout(() => el.classList.remove('show'), 2800)
+  }
+
+  showStory(titleKey: string, bodyKey: string, onClose: () => void): void {
+    this.storyClose = onClose
+    this.q('.story-title').textContent = this.i18n.t(titleKey)
+    this.q('.story-body').textContent = this.i18n.t(bodyKey)
+    this.setScreen('story')
+    requestAnimationFrame(() => this.q<HTMLButtonElement>('.story-close').focus({ preventScroll: true }))
+  }
+
+  closeStory(): void {
+    const cb = this.storyClose
+    this.storyClose = null
+    this.setScreen('hud')
+    cb?.()
   }
 
   hint(hint: Hint | null): void {
@@ -173,24 +184,23 @@ export class Ui {
   private renderHint(): void {
     const el = this.q('.hint')
     const hint = this.hintKey
-    if (!hint) {
-      el.classList.remove('is-active')
-      return
-    }
+    if (!hint) { el.classList.remove('is-active'); return }
     const method = this.input.method
     const glyph = method === 'gamepad' ? GLYPH.gamepad : GLYPH.keyboard
-    const key = hint === 'cores' ? 'hint.cores' : `hint.${hint}.${method}`
-    const vars = { keys: glyph.keys, stick: hint === 'look' ? GLYPH.gamepad.stickR : GLYPH.gamepad.keys, key: hint === 'dash' ? glyph.dash : glyph.jump }
-    el.querySelector('span')!.innerHTML = this.i18n.t(key, vars)
+    const keyMap: Record<Hint, string> = {
+      move: 'hint.move', look: 'hint.move', flashlight: 'hint.flashlight', hide: 'hint.hide', run: 'hint.run', holdbreath: 'hint.holdbreath',
+    }
+    const key = keyMap[hint]
+    let text = this.i18n.t(key)
+    if (method === 'touch') text = this.i18n.t(key)
+    else if (hint === 'move') text = `${glyph.keys} ${this.i18n.t('hint.move').replace('WASD 이동 · 마우스 시점', '').replace('WASD move · Mouse look', '')}`.trim() || text
+    // Glyph constants above are trusted <kbd> markup: stash those tags behind
+    // placeholders, escape everything else, then restore the real tags.
+    const kbdTags: string[] = []
+    const marked = text.replace(/<\/?kbd(?:\s[^<>]*)?>/g, tag => `\ue000${kbdTags.push(tag) - 1}\ue001`)
+    const escaped = marked.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    el.querySelector('span')!.innerHTML = escaped.replace(/\ue000(\d+)\ue001/g, (_m, i: string) => kbdTags[Number(i)] ?? '')
     el.classList.add('is-active')
-  }
-
-  private banner(text: string): void {
-    const el = this.q('.banner')
-    el.textContent = text
-    el.classList.remove('show')
-    void (el as HTMLElement).offsetWidth
-    el.classList.add('show')
   }
 
   // ─── results ────────────────────────────────────────────────────────────
@@ -201,7 +211,7 @@ export class Ui {
     const won = run.phase === 'won'
     const el = this.q('[data-screen="results"]')
     el.classList.toggle('is-won', won)
-    const titleKey = won ? 'results.won' : run.loseReason === 'time' ? 'results.lost.time' : 'results.lost.lives'
+    const titleKey = won ? 'results.won' : run.loseReason === 'time' ? 'results.lost.time' : 'results.lost.caught'
     this.q('.results-title').setAttribute('data-i18n', titleKey)
     const n = stars(run)
     for (const [i, s] of this.qa('.results-stars .star').entries()) {
@@ -211,7 +221,7 @@ export class Ui {
     const coreScore = run.score - run.timeBonus - run.lifeBonus
     const fmt = (v: number) => v.toLocaleString(this.i18n.locale)
     this.q('.r-cores').textContent = `${run.collected} / ${run.total}`
-    this.q('.r-core-score').textContent = fmt(coreScore)
+    this.q('.r-core-score').textContent = fmt(Math.max(0, coreScore))
     this.q('.r-time').textContent = formatClock(run.elapsed)
     this.q('.r-time-bonus').textContent = `+${fmt(run.timeBonus)}`
     this.q('.r-life-bonus').textContent = `+${fmt(run.lifeBonus)}`
@@ -245,14 +255,8 @@ export class Ui {
   private renderLeaderboard(): void {
     const list = this.q('.board')
     const board = this.save.data.leaderboard
-    if (board.length === 0) {
-      list.innerHTML = `<li class="board-empty">${this.i18n.t('leaderboard.empty')}</li>`
-      return
-    }
-    list.innerHTML = board
-      .map((e, i) => `<li class="${i === this.savedRank ? 'is-me' : ''}"><b>${i + 1}</b><span class="board-name"></span><span>${formatClock(e.seconds)}</span><em>${e.score.toLocaleString(this.i18n.locale)}</em></li>`)
-      .join('')
-    // Names are player-entered text: assign via textContent, never innerHTML.
+    if (board.length === 0) { list.innerHTML = `<li class="board-empty">${this.i18n.t('leaderboard.empty')}</li>`; return }
+    list.innerHTML = board.map((e, i) => `<li class="${i === this.savedRank ? 'is-me' : ''}"><b>${i + 1}</b><span class="board-name"></span><span>${formatClock(e.seconds)}</span><em>${e.score.toLocaleString(this.i18n.locale)}</em></li>`).join('')
     list.querySelectorAll('.board-name').forEach((el, i) => (el.textContent = board[i].name))
   }
 
@@ -263,9 +267,6 @@ export class Ui {
     el.textContent = this.i18n.t('menu.best', { score: best.toLocaleString(this.i18n.locale) })
   }
 
-  // ─── settings ───────────────────────────────────────────────────────────
-
-  /** Re-read the save into the Settings controls (call after changing settings outside the UI). */
   refreshSettings(): void {
     const d = this.save.data
     this.q<HTMLInputElement>('[name="musicVolume"]').value = String(d.musicVolume)
@@ -277,15 +278,13 @@ export class Ui {
       t.querySelector('span')!.setAttribute('data-i18n', on ? 'settings.on' : 'settings.off')
     }
     for (const b of this.qa<HTMLButtonElement>('.seg button')) {
-      const key = b.parentElement!.dataset.setting as 'quality' | 'locale'
-      const current = key === 'locale' ? this.i18n.locale : d.quality
+      const key = b.parentElement!.dataset.setting as 'quality' | 'locale' | 'difficulty'
+      const current = key === 'locale' ? this.i18n.locale : key === 'difficulty' ? d.difficulty : d.quality
       b.setAttribute('aria-pressed', String(b.dataset.value === current))
     }
     for (const r of this.qa<HTMLInputElement>('input[type="range"]')) r.style.setProperty('--fill', `${((Number(r.value) - Number(r.min)) / (Number(r.max) - Number(r.min))) * 100}%`)
     this.translate()
   }
-
-  // ─── events ─────────────────────────────────────────────────────────────
 
   private onClick(e: MouseEvent): void {
     const target = (e.target as HTMLElement).closest<HTMLElement>('[data-action], .toggle, .seg button')
@@ -294,17 +293,14 @@ export class Ui {
     if (target.matches('.toggle')) {
       const key = target.dataset.setting as 'muted' | 'invertY' | 'reducedMotion'
       this.actions.settings({ [key]: !this.save.data[key] })
-      this.refreshSettings()
-      this.audio.play('ui')
-      return
+      this.refreshSettings(); this.audio.play('ui'); return
     }
     if (target.matches('.seg button')) {
       const key = target.parentElement!.dataset.setting
       if (key === 'quality') this.actions.settings({ quality: target.dataset.value as Quality })
       if (key === 'locale') this.actions.settings({ locale: target.dataset.value as Locale })
-      this.refreshSettings()
-      this.audio.play('ui')
-      return
+      if (key === 'difficulty') this.actions.settings({ difficulty: target.dataset.value as Difficulty })
+      this.refreshSettings(); this.audio.play('ui'); return
     }
     const action = target.dataset.action
     switch (action) {
@@ -316,6 +312,7 @@ export class Ui {
       case 'leaderboard': this.push('leaderboard'); break
       case 'back': this.back(); break
       case 'save-score': this.saveScore(); break
+      case 'story-close': this.closeStory(); break
       case 'pause': window.dispatchEvent(new CustomEvent('game:pause')); break
     }
   }
@@ -330,55 +327,32 @@ export class Ui {
   private onKey(e: KeyboardEvent): void {
     if (this.screen === 'hud' || this.screen === 'boot') return
     const typing = (e.target as HTMLElement).matches?.('input[type="text"]')
+    if (e.code === 'Enter' && this.screen === 'story') { e.preventDefault(); this.closeStory(); return }
     if ((e.code === 'Escape' || (e.code === 'Backspace' && !typing)) && this.screen !== 'title') {
-      // The pause toggle in main.ts owns Escape on the pause screen itself.
-      if (this.screen !== 'pause' && this.screen !== 'results') {
-        e.preventDefault()
-        // Escape is also the pause toggle; consume it so leaving Settings doesn't resume the run.
-        this.input.consume('pause')
-        this.back()
+      if (this.screen !== 'pause' && this.screen !== 'results' && this.screen !== 'story') {
+        e.preventDefault(); this.input.consume('pause'); this.back()
       }
       return
     }
-    if (e.code === 'ArrowDown' || e.code === 'ArrowUp') {
-      e.preventDefault()
-      this.moveFocus(e.code === 'ArrowDown' ? 1 : -1)
-    }
+    if (e.code === 'ArrowDown' || e.code === 'ArrowUp') { e.preventDefault(); this.moveFocus(e.code === 'ArrowDown' ? 1 : -1) }
   }
 
-  /** Per-frame gamepad menu navigation (keyboard uses native focus + onKey). */
   frame(frameSeconds: number): void {
-    if (this.input.method !== this.lastMethod) {
-      this.lastMethod = this.input.method
-      this.renderPrompts()
-      this.renderHint()
-    }
+    if (this.input.method !== this.lastMethod) { this.lastMethod = this.input.method; this.renderPrompts(); this.renderHint() }
     if (this.screen === 'hud' || this.screen === 'boot') return
-    if (this.input.method !== 'gamepad') {
-      this.input.consume('confirm')
-      this.input.consume('back')
-      return
-    }
-    const y = this.input.move.y
-    const x = this.input.move.x
+    if (this.input.method !== 'gamepad') { this.input.consume('confirm'); this.input.consume('back'); return }
+    const y = this.input.move.y; const x = this.input.move.x
     this.navRepeat = Math.max(0, this.navRepeat - frameSeconds)
     const active = document.activeElement as HTMLElement | null
-    if (Math.abs(y) > 0.6 && this.navRepeat <= 0) {
-      this.moveFocus(y < 0 ? 1 : -1)
-      this.navRepeat = 0.22
-    } else if (Math.abs(x) > 0.6 && this.navRepeat <= 0 && active?.matches('input[type="range"]')) {
+    if (Math.abs(y) > 0.6 && this.navRepeat <= 0) { this.moveFocus(y < 0 ? 1 : -1); this.navRepeat = 0.22 }
+    else if (Math.abs(x) > 0.6 && this.navRepeat <= 0 && active?.matches('input[type="range"]')) {
       const r = active as HTMLInputElement
       r.value = String(Number(r.value) + Math.sign(x) * Number(r.step || 0.1))
-      r.dispatchEvent(new Event('input', { bubbles: true }))
-      this.navRepeat = 0.12
+      r.dispatchEvent(new Event('input', { bubbles: true })); this.navRepeat = 0.12
     } else if (Math.abs(x) > 0.6 && this.navRepeat <= 0 && active?.parentElement?.matches('.seg')) {
       const sib = (Math.sign(x) > 0 ? active.nextElementSibling : active.previousElementSibling) as HTMLElement | null
-      sib?.focus()
-      this.navRepeat = 0.22
-    } else if (Math.abs(y) < 0.3 && Math.abs(x) < 0.3) {
-      this.navRepeat = 0
-    }
-    // Navigation and confirm may arrive together; activate the newly focused control.
+      sib?.focus(); this.navRepeat = 0.22
+    } else if (Math.abs(y) < 0.3 && Math.abs(x) < 0.3) this.navRepeat = 0
     if (this.input.consume('confirm')) (document.activeElement as HTMLElement | null)?.click()
     if (this.input.consume('back') && this.screen !== 'title') this.back()
   }
@@ -390,8 +364,7 @@ export class Ui {
 
   private moveFocus(dir: 1 | -1): void {
     const items = this.navItems()
-    if (items.length === 0) return
-    // Buttons inside one segmented control count as a single row.
+    if (!items.length) return
     const rows: HTMLElement[][] = []
     for (const el of items) {
       const seg = el.parentElement?.matches('.seg') ? el.parentElement : null
@@ -404,48 +377,39 @@ export class Ui {
     ;(next.find(el => el.getAttribute('aria-pressed') === 'true') ?? next[0]).focus()
   }
 
-  // ─── helpers ────────────────────────────────────────────────────────────
-
   private translate(): void {
     for (const el of this.root.querySelectorAll<HTMLElement>('[data-i18n]')) el.textContent = this.i18n.t(el.dataset.i18n!)
     for (const el of this.root.querySelectorAll<HTMLElement>('[data-i18n-label]')) el.setAttribute('aria-label', this.i18n.t(el.dataset.i18nLabel!))
     for (const el of this.root.querySelectorAll<HTMLInputElement>('[data-i18n-placeholder]')) el.placeholder = this.i18n.t(el.dataset.i18nPlaceholder!)
-    this.renderPrompts()
-    this.renderHint()
+    this.renderPrompts(); this.renderHint()
     if (this.screen === 'title') this.renderBest()
     if (this.screen === 'leaderboard') this.renderLeaderboard()
     this.hudCache.clear()
     document.title = this.i18n.t('game.title')
   }
 
-  /** Bottom-bar button prompts follow the active input method. */
   renderPrompts(): void {
     const g = this.input.method === 'gamepad' ? GLYPH.gamepad : GLYPH.keyboard
     const html = this.input.method === 'touch' ? '' : `<span>${g.select} ${this.i18n.t('prompt.select')}</span><span>${g.back} ${this.i18n.t('prompt.back')}</span>`
     for (const el of this.qa('.prompts')) el.innerHTML = html
   }
 
-  /** Update a HUD text slot only when it changed; returns true if it did. */
   private set(slot: string, html: string): boolean {
     if (this.hudCache.get(slot) === html) return false
     this.hudCache.set(slot, html)
-    this.q(`[data-slot="${slot}"]`).innerHTML = html
+    this.q(`[data-slot="${slot}"]`).innerHTML = html.replace(/</g, '&lt;')
     return true
   }
 
-  private q<T extends HTMLElement = HTMLElement>(sel: string): T {
-    return this.root.querySelector<T>(sel)!
-  }
-
-  private qa<T extends HTMLElement = HTMLElement>(sel: string): T[] {
-    return [...this.root.querySelectorAll<T>(sel)]
-  }
+  private q<T extends HTMLElement = HTMLElement>(sel: string): T { return this.root.querySelector<T>(sel)! }
+  private qa<T extends HTMLElement = HTMLElement>(sel: string): T[] { return [...this.root.querySelectorAll<T>(sel)] }
 
   private template(): string {
     const range = (name: string, label: string, min: number, max: number, step: number) =>
       `<label class="row"><span data-i18n="${label}"></span><input data-nav type="range" name="${name}" min="${min}" max="${max}" step="${step}"></label>`
     const toggle = (setting: string, label: string) =>
       `<div class="row"><span data-i18n="${label}"></span><button data-nav class="toggle" data-setting="${setting}" aria-pressed="false"><i></i><span></span></button></div>`
+    const star = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 3 6.6 7.2.8-5.4 4.9 1.5 7.1L12 17.8 5.7 21.4 9 8.6Z" fill="currentColor"/></svg>'
     return /* html */ `
 <section class="screen screen-boot is-active" data-screen="boot">
   <div class="boot-logo" data-i18n="game.title"></div>
@@ -457,10 +421,7 @@ export class Ui {
   <div class="title-vignette"></div>
   <div class="title-best is-hidden"></div>
   <div class="title-block">
-    <div class="logo">
-      <span class="logo-gem">${ICON.core}</span>
-      <h1 class="logo-text" data-i18n="game.title"></h1>
-    </div>
+    <div class="logo"><h1 class="logo-text" data-i18n="game.title"></h1></div>
     <p class="tagline" data-i18n="game.tagline"></p>
     <nav class="menu">
       <button data-nav class="btn btn-primary" data-action="play"><span data-i18n="menu.play"></span></button>
@@ -472,33 +433,49 @@ export class Ui {
 </section>
 
 <section class="screen screen-hud" data-screen="hud">
+  <div class="vignette"></div>
   <div class="hurt-vignette"></div>
+  <div class="film-grain"></div>
   <div class="popups"></div>
-  <div class="hud-top-left">
-    <div class="hud-panel hud-cores"><span class="hud-core-icon">${ICON.core}</span><b data-slot="cores"></b></div>
-    <div class="hud-score"><span data-i18n="hud.score"></span><b data-slot="score"></b></div>
+  <div class="hud-root">
+    <div class="hud-top-left">
+      <div class="hud-panel"><span data-i18n="hud.objective"></span><b data-slot="objective"></b><em>📖 <span data-slot="diary"></span></em></div>
+      <div class="hud-compass"><span class="hud-compass-arrow">${ICON.arrow}</span><b data-slot="distance"></b></div>
+    </div>
+    <div class="hud-top-right">
+      <button class="hud-pause" data-action="pause" data-i18n-label="touch.pause">${ICON.pause}</button>
+    </div>
+    <div class="hud-bottom-left">
+      <div class="meter meter-battery"><span data-i18n="hud.battery"></span><div class="meter-bar"><i></i></div></div>
+      <div class="meter meter-stamina"><span data-i18n="hud.stamina"></span><div class="meter-bar"><i></i></div></div>
+      <div class="hud-heart-wrap"><span data-i18n="hud.heartbeat"></span><b class="hud-heart">62</b></div>
+    </div>
+    <div class="hud-interact" data-slot="interact"></div>
+    <div class="banner"></div>
+    <div class="subtitle"></div>
+    <div class="hint"><span></span></div>
+    <div class="touch">
+      <div class="touch-stick"><i></i></div>
+      <button class="touch-btn touch-sprint" data-touch="sprint"><span data-i18n="touch.sprint"></span></button>
+      <button class="touch-btn touch-crouch" data-touch="crouch"><span data-i18n="touch.crouch"></span></button>
+      <button class="touch-btn touch-flash" data-touch="flashlight"><span data-i18n="touch.flashlight"></span></button>
+      <button class="touch-btn touch-use" data-touch="interact"><span data-i18n="touch.interact"></span></button>
+    </div>
   </div>
-  <div class="hud-top-center">
-    <div class="hud-clock"><b data-slot="clock"></b></div>
-    <div class="hud-compass"><span class="hud-compass-arrow">${ICON.arrow}</span><b data-slot="distance"></b></div>
-  </div>
-  <div class="hud-top-right">
-    <div class="hud-cells">${`<span class="hud-cell">${ICON.cell}</span>`.repeat(CONFIG.run.lives)}</div>
-    <button class="hud-pause" data-action="pause" data-i18n-label="touch.pause">${ICON.pause}</button>
-  </div>
-  <div class="hud-combo"><b data-slot="combo"></b><span data-i18n="hud.combo"></span><div class="hud-combo-bar"><i></i></div></div>
-  <div class="banner"></div>
-  <div class="hint"><span></span></div>
-  <div class="touch">
-    <div class="touch-stick"><i></i></div>
-    <button class="touch-btn touch-dash" data-touch="dash"><span data-i18n="touch.dash"></span></button>
-    <button class="touch-btn touch-jump" data-touch="jump"><span data-i18n="touch.jump"></span></button>
+</section>
+
+<section class="screen screen-story screen-modal" data-screen="story">
+  <div class="modal modal-story">
+    <h2 class="story-title modal-title"></h2>
+    <p class="story-body"></p>
+    <nav class="menu menu-row"><button data-nav class="btn btn-primary story-close" data-action="story-close"><span data-i18n="menu.continue"></span></button></nav>
   </div>
 </section>
 
 <section class="screen screen-pause screen-modal" data-screen="pause">
   <div class="modal">
     <h2 class="modal-title" data-i18n="pause.title"></h2>
+    <p class="pause-warning" data-i18n="pause.warning"></p>
     <nav class="menu">
       <button data-nav class="btn btn-primary" data-action="resume"><span data-i18n="menu.continue"></span></button>
       <button data-nav class="btn" data-action="restart"><span data-i18n="menu.restart"></span></button>
@@ -521,6 +498,9 @@ export class Ui {
       <fieldset><legend data-i18n="settings.controls"></legend>
         ${range('sensitivity', 'settings.sensitivity', 0.2, 3, 0.1)}
         ${toggle('invertY', 'settings.invertY')}
+        <div class="row"><span data-i18n="settings.difficulty"></span><div class="seg" data-setting="difficulty">
+          <button data-nav data-value="normal" data-i18n="settings.difficulty.normal"></button><button data-nav data-value="hard" data-i18n="settings.difficulty.hard"></button>
+        </div></div>
       </fieldset>
       <fieldset><legend data-i18n="settings.display"></legend>
         <div class="row"><span data-i18n="settings.quality"></span><div class="seg" data-setting="quality">
@@ -528,7 +508,7 @@ export class Ui {
         </div></div>
         ${toggle('reducedMotion', 'settings.reducedMotion')}
         <div class="row"><span data-i18n="settings.language"></span><div class="seg" data-setting="locale">
-          <button data-nav data-value="en" lang="en">English</button><button data-nav data-value="zh-CN" lang="zh-CN">简体中文</button>
+          <button data-nav data-value="ko" lang="ko">한국어</button><button data-nav data-value="en" lang="en">English</button>
         </div></div>
       </fieldset>
     </div>
@@ -549,7 +529,7 @@ export class Ui {
 
 <section class="screen screen-results screen-modal" data-screen="results">
   <div class="modal modal-results">
-    <div class="results-stars">${`<span class="star">${ICON.star}</span>`.repeat(3)}</div>
+    <div class="results-stars">${`<span class="star">${star}</span>`.repeat(3)}</div>
     <h2 class="results-title modal-title"></h2>
     <div class="results-best" data-i18n="results.newBest"></div>
     <dl class="results-table">

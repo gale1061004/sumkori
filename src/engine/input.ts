@@ -4,22 +4,21 @@
  *
  * Call `endFrame()` once per rendered frame after gameplay consumed edge-triggered presses.
  */
-export type Action = 'jump' | 'sprint' | 'dash' | 'pause' | 'confirm' | 'back' | 'interact'
+export type Action = 'sprint' | 'pause' | 'confirm' | 'back' | 'interact' | 'flashlight' | 'crouch'
 export type InputMethod = 'keyboard' | 'gamepad' | 'touch'
 
 const KEY_BINDINGS: Record<Action, string[]> = {
-  jump: ['Space'],
   sprint: ['ShiftLeft', 'ShiftRight'],
-  dash: ['KeyF', 'KeyJ'],
   pause: ['Escape', 'KeyP'],
   confirm: ['Enter', 'NumpadEnter'],
-  // Menus handle Escape/Backspace themselves via DOM keydown; `back` is the gamepad B button.
   back: [],
   interact: ['KeyE'],
+  flashlight: ['KeyF'],
+  crouch: ['ControlLeft', 'ControlRight', 'KeyC'],
 }
 const MOVE_KEYS = { up: ['KeyW', 'ArrowUp'], down: ['KeyS', 'ArrowDown'], left: ['KeyA', 'ArrowLeft'], right: ['KeyD', 'ArrowRight'] }
 // Standard gamepad mapping: A=0, B=1, X=2, Y=3, LB=4, RB=5, RT=7, Start=9, L3=10.
-const PAD_BINDINGS: Record<Action, number[]> = { jump: [0], sprint: [4, 10], dash: [2, 5, 7], pause: [9], confirm: [0], back: [1], interact: [3] }
+const PAD_BINDINGS: Record<Action, number[]> = { sprint: [5, 7], pause: [9], confirm: [0], back: [1], interact: [2], flashlight: [3], crouch: [4, 10] }
 
 export class Input {
   /** Movement intent in [-1, 1]: x = strafe right, y = forward. */
@@ -53,7 +52,6 @@ export class Input {
       for (const [action, codes] of Object.entries(KEY_BINDINGS) as [Action, string[]][]) {
         if (codes.includes(e.code)) this.pressed_.add(action)
       }
-      // Keep the page from scrolling, but never block typing in text fields (leaderboard name).
       const typing = (e.target as HTMLElement | null)?.matches?.('input, textarea')
       if (!typing && (e.code === 'Space' || e.code.startsWith('Arrow'))) e.preventDefault()
     })
@@ -63,8 +61,8 @@ export class Input {
       if (e.gamepad.index === this.padIndex) this.resetPad()
     })
     on(window, 'mousedown', e => {
-      // Left click dashes while the mouse is captured for camera look.
-      if (document.pointerLockElement === canvas && e.button === 0) this.pressed_.add('dash')
+      // Left click interacts while the mouse is captured for camera look.
+      if (document.pointerLockElement === canvas && e.button === 0) this.pressed_.add('interact')
     })
     on(window, 'mousemove', e => {
       if (document.pointerLockElement !== canvas) return
@@ -142,12 +140,10 @@ export class Input {
         x = dx || lx
         y = dy || -ly
       }
-      // Preserve the 60 Hz turn rate at every render frequency.
       this.look.x += rx * 2.7 * frameSeconds
       this.look.y += ry * 2.7 * frameSeconds
       for (const [action, buttons] of Object.entries(PAD_BINDINGS) as [Action, number[]][]) {
         if (buttons.some(i => pad.buttons[i]?.pressed)) this.held_.add(action)
-        // Alternate bindings are independent physical presses, even when another is held.
         if (buttons.some(i => pad.buttons[i]?.pressed && !this.padPrev[i])) this.pressed_.add(action)
       }
       this.padPrev = pad.buttons.map(b => b.pressed)
@@ -168,7 +164,7 @@ export class Input {
 
   /**
    * Read and clear a press. Use this inside fixed simulation steps: several steps can run in one
-   * rendered frame, and a press must trigger exactly one jump/confirm.
+   * rendered frame, and a press must trigger exactly one interaction.
    */
   consume(action: Action): boolean {
     return this.pressed_.delete(action)

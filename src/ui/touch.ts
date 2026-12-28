@@ -1,8 +1,8 @@
 import type { Input } from '../engine/input'
 
 /**
- * On-screen touch controls: a hidden-until-touch floating stick on the left half, drag-to-look on
- * the right half, and JUMP / DASH buttons. Enabled automatically on the first touch.
+ * On-screen touch controls: hidden-until-touch floating stick on the left,
+ * drag-to-look on the right, and buttons for sprint/crouch/flashlight/use.
  */
 export class TouchControls {
   private stickId: number | null = null
@@ -21,12 +21,8 @@ export class TouchControls {
     const enable = () => document.body.classList.add('has-touch')
     if (matchMedia('(pointer: coarse)').matches) enable()
     window.addEventListener('touchstart', enable, { once: true, passive: true })
-    // Any touch switches hints/prompts to touch, even taps on menu buttons.
     window.addEventListener('pointerdown', e => {
-      if (e.pointerType === 'touch') {
-        enable()
-        this.input.method = 'touch'
-      }
+      if (e.pointerType === 'touch') { enable(); this.input.method = 'touch' }
     }, { capture: true })
 
     const canvas = document.querySelector<HTMLCanvasElement>('#game')!
@@ -49,10 +45,7 @@ export class TouchControls {
         let dx = e.clientX - this.origin.x
         let dy = e.clientY - this.origin.y
         const len = Math.hypot(dx, dy)
-        if (len > r) {
-          dx = (dx / len) * r
-          dy = (dy / len) * r
-        }
+        if (len > r) { dx = (dx / len) * r; dy = (dy / len) * r }
         this.knob.style.transform = `translate(${dx}px, ${dy}px)`
         this.input.setTouchMove(dx / r, -dy / r)
       } else if (e.pointerId === this.lookId) {
@@ -74,17 +67,16 @@ export class TouchControls {
     window.addEventListener('pointercancel', end)
     window.addEventListener('blur', () => {
       if (this.stickId !== null) resetStick()
-      this.lookId = null
       for (const btn of layer.querySelectorAll<HTMLElement>('[data-touch]')) {
         if (btn.classList.contains('is-down')) {
           btn.classList.remove('is-down')
-          this.input.setTouchButton(btn.dataset.touch as 'jump' | 'dash', false)
+          this.input.setTouchButton(btn.dataset.touch as 'sprint' | 'crouch' | 'flashlight' | 'interact', false)
         }
       }
     })
 
     for (const btn of layer.querySelectorAll<HTMLElement>('[data-touch]')) {
-      const action = btn.dataset.touch as 'jump' | 'dash'
+      const action = btn.dataset.touch as 'sprint' | 'crouch' | 'flashlight' | 'interact'
       btn.addEventListener('pointerdown', e => {
         e.preventDefault()
         btn.setPointerCapture(e.pointerId)

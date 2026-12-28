@@ -30,10 +30,11 @@ async function boot(): Promise<void> {
     if (!game) return
     audio.unlock()
     audio.startMusic()
-    game.start(tutorial)
     ui.show('hud')
+    game.setDifficulty(save.data.difficulty === 'hard')
+    game.start(tutorial)
     loop.resetAccumulator()
-    input.lockPointer()
+    if (game.mode === 'playing') input.lockPointer()
   }
   const pause = () => {
     if (game?.mode !== 'playing') return
@@ -63,6 +64,7 @@ async function boot(): Promise<void> {
       save.update(patch)
       applySettings(save.data)
       if (patch.locale) i18n.set(patch.locale)
+      if (patch.difficulty !== undefined) game?.setDifficulty(patch.difficulty === 'hard')
       if (qualityChanged) game?.setQuality(save.data.quality)
     },
   })
@@ -96,7 +98,14 @@ async function boot(): Promise<void> {
       input.unlockPointer()
       window.setTimeout(() => ui.showResults(run), run.phase === 'won' ? 1400 : 900)
     },
+    story: (titleKey, bodyKey, onClose) => ui.showStory(titleKey, bodyKey, onClose),
+    subtitle: key => ui.subtitle(key),
+    banner: key => ui.banner(key),
+    hud: hud => ui.updateHud(game!.run, game!.compass(), hud),
+    setLang: () => undefined,
+    getLang: () => i18n.locale,
   })
+  game.setDifficulty(save.data.difficulty === 'hard')
   game.reducedMotion = save.data.reducedMotion
   if (import.meta.env.DEV) {
     const [{ registerGameTuning }, { tuning }] = await Promise.all([
@@ -115,9 +124,9 @@ async function boot(): Promise<void> {
         else if (g.mode === 'paused' && ui.screen === 'pause') resume()
       }
       ui.frame(frameSeconds)
-      loop.paused = g.mode === 'paused'
+      loop.paused = g.mode === 'paused' || g.mode === 'story'
       g.render(alpha, frameSeconds)
-      if (g.mode === 'playing' || g.mode === 'ended') ui.updateHud(g.run, g.compass())
+      if (g.mode === 'playing' || g.mode === 'ended' || g.mode === 'story') ui.updateHud(g.run, g.compass(), null)
     },
   })
   loop.start()

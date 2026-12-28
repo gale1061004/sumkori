@@ -2,8 +2,9 @@
  * Versioned local save. Everything the player keeps between sessions lives in one JSON record so
  * it is easy to migrate. Corrupt or foreign data falls back to defaults instead of crashing.
  */
-export type Locale = 'en' | 'zh-CN'
+export type Locale = 'ko' | 'en'
 export type Quality = 'low' | 'medium' | 'high'
+export type Difficulty = 'normal' | 'hard'
 
 export type ScoreEntry = { name: string; score: number; seconds: number; at: number }
 
@@ -21,9 +22,10 @@ export type SaveData = {
   tutorialDone: boolean
   playerName: string
   leaderboard: ScoreEntry[]
+  difficulty: Difficulty
 }
 
-export const SAVE_KEY = 'game3d.save'
+export const SAVE_KEY = 'sumkori.save.v2'
 export const LEADERBOARD_SIZE = 10
 
 export function defaultSave(): SaveData {
@@ -31,7 +33,7 @@ export function defaultSave(): SaveData {
     version: 1,
     locale: '',
     musicVolume: 0.7,
-    sfxVolume: 0.8,
+    sfxVolume: 0.85,
     muted: false,
     sensitivity: 1,
     invertY: false,
@@ -40,6 +42,7 @@ export function defaultSave(): SaveData {
     tutorialDone: false,
     playerName: 'PLAYER',
     leaderboard: [],
+    difficulty: 'normal',
   }
 }
 
@@ -61,7 +64,7 @@ export function parseSave(raw: string | null): SaveData {
   const board = Array.isArray(data.leaderboard) ? data.leaderboard : []
   return {
     version: 1,
-    locale: data.locale === 'en' || data.locale === 'zh-CN' ? data.locale : '',
+    locale: data.locale === 'ko' || data.locale === 'en' ? data.locale : '',
     musicVolume: clamp01(data.musicVolume, base.musicVolume),
     sfxVolume: clamp01(data.sfxVolume, base.sfxVolume),
     muted: data.muted === true,
@@ -75,6 +78,7 @@ export function parseSave(raw: string | null): SaveData {
       .filter((e): e is ScoreEntry => !!e && typeof e === 'object' && typeof (e as ScoreEntry).name === 'string' && Number.isFinite((e as ScoreEntry).score))
       .map(e => ({ name: e.name.slice(0, 16), score: Math.max(0, Math.floor(e.score)), seconds: Number.isFinite(e.seconds) ? e.seconds : 0, at: Number.isFinite(e.at) ? e.at : 0 }))
       .slice(0, LEADERBOARD_SIZE),
+    difficulty: data.difficulty === 'hard' ? 'hard' : 'normal',
   }
 }
 

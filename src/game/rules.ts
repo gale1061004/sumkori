@@ -1,11 +1,7 @@
 import { CONFIG } from './config'
 
-/**
- * Pure run rules: score, combo, lives, clock, win/lose. No three.js, no Rapier, no DOM — the
- * scene reports events and reads the resulting state, and unit tests cover every rule here.
- */
 export type RunPhase = 'playing' | 'won' | 'lost'
-export type LoseReason = 'time' | 'lives'
+export type LoseReason = 'caught' | 'time'
 
 export type RunState = {
   unranked: boolean
@@ -20,7 +16,6 @@ export type RunState = {
   combo: number
   comboTimer: number
   invulnerable: number
-  /** End-of-run bonuses (already included in `score`), kept separate for the results screen. */
   timeBonus: number
   lifeBonus: number
 }
@@ -59,32 +54,36 @@ export function tick(s: RunState, dt: number): RunState {
   return next
 }
 
-/** A core was picked up. Returns the new state and the points it was worth (for popups). */
 export function collect(s: RunState, rules = CONFIG): { state: RunState; points: number } {
   if (s.phase !== 'playing') return { state: s, points: 0 }
   const combo = Math.min(rules.score.comboMax, s.comboTimer > 0 ? s.combo + 1 : 1)
   const points = rules.score.core * combo
   const collected = s.collected + 1
-  let next: RunState = { ...s, score: s.score + points, combo, comboTimer: rules.score.comboWindow, collected }
-  if (collected >= s.total) {
-    const timeBonus = Math.ceil(next.timeLeft) * rules.score.timeBonus
-    const lifeBonus = next.lives * rules.score.lifeBonus
-    next = { ...next, phase: 'won', timeBonus, lifeBonus, score: next.score + timeBonus + lifeBonus }
-  }
+  const next: RunState = { ...s, score: s.score + points, combo, comboTimer: rules.score.comboWindow, collected }
   return { state: next, points }
 }
 
-/** The player was hit or fell. Ignored while invulnerable unless `fell` (falling always costs a life). */
+export function markCaught(s: RunState): RunState {
+  if (s.phase !== 'playing') return s
+  return { ...s, phase: 'lost', loseReason: 'caught', lives: 0, combo: 0, comboTimer: 0 }
+}
+
+export function markWon(s: RunState, rules = CONFIG): RunState {
+  if (s.phase !== 'playing') return s
+  const timeBonus = Math.ceil(s.timeLeft) * rules.score.timeBonus
+  const lifeBonus = s.lives * rules.score.lifeBonus
+  return { ...s, phase: 'won', timeBonus, lifeBonus, score: s.score + timeBonus + lifeBonus }
+}
+
 export function damage(s: RunState, fell = false, rules = CONFIG): { state: RunState; hurt: boolean } {
   if (s.phase !== 'playing') return { state: s, hurt: false }
   if (!fell && s.invulnerable > 0) return { state: s, hurt: false }
   const lives = s.lives - 1
   const next: RunState = { ...s, lives, combo: 0, comboTimer: 0, invulnerable: rules.run.invulnerable }
-  if (lives <= 0) return { state: { ...next, lives: 0, phase: 'lost', loseReason: 'lives' }, hurt: true }
+  if (lives <= 0) return { state: { ...next, lives: 0, phase: 'lost', loseReason: 'caught' }, hurt: true }
   return { state: next, hurt: true }
 }
 
-/** Star rating on the results screen: 1 for finishing, +1 at half time left, +1 with no hits. */
 export function stars(s: RunState, rules = CONFIG): number {
   if (s.phase !== 'won') return 0
   let n = 1
