@@ -228,6 +228,8 @@ export class Ui {
     this.q('.r-total').textContent = fmt(run.score)
     const best = this.save.data.leaderboard[0]?.score ?? 0
     this.q('.results-best').classList.toggle('is-active', !run.unranked && run.score > best && run.score > 0)
+    // On a loss she asks first: "again?" — the plain menu only returns after that.
+    el.classList.toggle('is-lost', !won)
     const form = this.q('.results-save')
     form.classList.toggle('is-hidden', run.unranked || run.score <= 0 || insertScore(this.save.data.leaderboard, this.entry(run)).rank < 0)
     form.classList.remove('is-saved')
@@ -235,6 +237,8 @@ export class Ui {
     this.q('.results-rank').textContent = ''
     this.translate()
     this.show('results')
+    // Focus the question she is asking, not the score form behind it.
+    if (!won) requestAnimationFrame(() => this.q<HTMLButtonElement>('.caught-prompt [data-action="restart"]')?.focus({ preventScroll: true }))
   }
 
   private entry(run: RunState) {
@@ -545,7 +549,14 @@ export class Ui {
       <span class="results-saved" data-i18n="results.saved"></span>
       <span class="results-rank"></span>
     </div>
-    <nav class="menu menu-row">
+    <div class="caught-prompt">
+      <p class="caught-question" data-i18n="results.retryQuestion"></p>
+      <nav class="menu menu-row">
+        <button data-nav class="btn btn-primary" data-action="restart"><span data-i18n="results.retryYes"></span></button>
+        <button data-nav class="btn" data-action="quit"><span data-i18n="results.retryNo"></span></button>
+      </nav>
+    </div>
+    <nav class="menu menu-row results-menu">
       <button data-nav class="btn btn-primary" data-action="restart"><span data-i18n="results.retry"></span></button>
       <button data-nav class="btn" data-action="quit"><span data-i18n="results.title"></span></button>
     </nav>

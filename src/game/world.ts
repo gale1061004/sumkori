@@ -68,7 +68,7 @@ export class World {
       for(let i=0;i<900;i++){ g.fillStyle=`rgba(${20+Math.random()*40},${25+Math.random()*35},${20+Math.random()*30},${Math.random()*0.25})`; g.fillRect(Math.random()*w,Math.random()*h,2+Math.random()*8,1+Math.random()*5) }
       for(let i=0;i<24;i++){ g.strokeStyle=`rgba(30,32,28,${0.15+Math.random()*0.3})`; g.lineWidth=1+Math.random()*3; g.beginPath(); const x=Math.random()*w; g.moveTo(x,Math.random()*h*0.4); g.lineTo(x+(Math.random()-0.5)*8,h*(0.5+Math.random()*0.5)); g.stroke() }
     }); tex.repeat.set(2,1)
-    return new THREE.MeshStandardMaterial({ map: tex, roughness: 0.95 })
+    return new THREE.MeshStandardMaterial({ map: tex, bumpMap: tex, bumpScale: 0.6, roughness: 0.95 })
   }
   private floorMat(): THREE.MeshStandardMaterial {
     const tex = canvasTexture((g,w,h)=>{
@@ -76,7 +76,7 @@ export class World {
       for(let y=0;y<h/t;y++)for(let x=0;x<w/t;x++){ g.fillStyle=(x+y)%2?'#454a48':'#383d3c'; g.fillRect(x*t,y*t,t-1,t-1) }
       for(let i=0;i<1200;i++){ g.fillStyle=`rgba(0,0,0,${Math.random()*0.3})`; g.fillRect(Math.random()*w,Math.random()*h,2,2) }
     }); tex.repeat.set(12,10)
-    return new THREE.MeshStandardMaterial({ map: tex, roughness: 0.85 })
+    return new THREE.MeshStandardMaterial({ map: tex, bumpMap: tex, bumpScale: 0.35, roughness: 0.78 })
   }
   private wall(x:number,z:number,w:number,d:number,h=3.2): THREE.Mesh {
     const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d), this.wallMat()); m.position.set(x,h/2,z); m.castShadow=true; m.receiveShadow=true; this.scene.add(m)
@@ -166,8 +166,45 @@ export class World {
     this.hideSpots.push({id,pos:new THREE.Vector3(x,0.55,z),yaw:ry,kind:'desk'})
   }
   private blood(x:number,z:number,s:number): void {
-    const tex=canvasTexture((g,w,h)=>{ g.clearRect(0,0,w,h); g.fillStyle='rgba(90,8,8,0.85)'; g.beginPath(); g.ellipse(w/2,h/2,w*0.32,h*0.22,0.4,0,Math.PI*2); g.fill(); for(let i=0;i<26;i++){ const a=Math.random()*Math.PI*2,r=Math.random()*w*0.42; g.beginPath(); g.arc(w/2+Math.cos(a)*r,h/2+Math.sin(a)*r*0.7,2+Math.random()*9,0,Math.PI*2); g.fill() } })
-    const m=new THREE.Mesh(new THREE.PlaneGeometry(s,s), new THREE.MeshBasicMaterial({map:tex,transparent:true,depthWrite:false,opacity:0.9})); m.rotation.x=-Math.PI/2; m.rotation.z=Math.random()*Math.PI; m.position.set(x,0.02,z); m.renderOrder=2; this.scene.add(m)
+    // Dried, old blood soaked into tile: near-black maroon, matte with only a
+    // faint damp sheen in the deepest part. Irregular lobed outline, drag
+    // smears, tailed splatter and a wandering drip trail. A standard material
+    // so the flashlight catches it unevenly instead of flat paint.
+    const tex=canvasTexture((g,w,h)=>{
+      g.clearRect(0,0,w,h)
+      const cx=w/2, cy=h/2
+      const N=30, pts:{x:number,y:number}[]=[]
+      for(let i=0;i<N;i++){ const a=(i/N)*Math.PI*2; const r=0.22+Math.random()*0.19; pts.push({x:cx+Math.cos(a)*r*w*1.18, y:cy+Math.sin(a)*r*h*0.95}) }
+      const blobPath=()=>{ g.beginPath(); for(let i=0;i<N;i++){ const p=pts[i], q=pts[(i+1)%N]; const mx=(p.x+q.x)/2, my=(p.y+q.y)/2; if(i===0) g.moveTo(mx,my); else g.quadraticCurveTo(p.x,p.y,mx,my) } g.closePath() }
+      const grad=g.createRadialGradient(cx,cy,w*0.02,cx,cy,w*0.48)
+      grad.addColorStop(0,'rgba(52,4,6,0.95)'); grad.addColorStop(0.4,'rgba(38,3,5,0.9)'); grad.addColorStop(0.75,'rgba(28,2,4,0.78)'); grad.addColorStop(1,'rgba(20,1,3,0.5)')
+      blobPath(); g.fillStyle=grad; g.fill()
+      // satellite lobes bleeding off the main pool
+      for(let i=0;i<7;i++){ const a=Math.random()*Math.PI*2, r=w*(0.24+Math.random()*0.12); const lx=cx+Math.cos(a)*r, ly=cy+Math.sin(a)*r*0.78; g.fillStyle=`rgba(34,2,4,${0.55+Math.random()*0.3})`; g.beginPath(); g.ellipse(lx,ly,10+Math.random()*34,7+Math.random()*20,a,0,Math.PI*2); g.fill() }
+      // coagulated near-black patches
+      for(let i=0;i<12;i++){ const a=Math.random()*Math.PI*2, r=Math.random()*w*0.2; g.fillStyle=`rgba(16,1,2,${0.3+Math.random()*0.35})`; g.beginPath(); g.ellipse(cx+Math.cos(a)*r,cy+Math.sin(a)*r*0.75,6+Math.random()*26,4+Math.random()*13,Math.random()*Math.PI,0,Math.PI*2); g.fill() }
+      // dried crust rim + paler stain halo soaked into the tile
+      blobPath(); g.strokeStyle='rgba(14,1,2,0.75)'; g.lineWidth=6; g.stroke()
+      g.save(); g.translate(cx,cy); g.scale(1.18,1.18); g.translate(-cx,-cy); blobPath(); g.strokeStyle='rgba(46,6,7,0.28)'; g.lineWidth=16; g.stroke(); g.restore()
+      // drag smears: tapered streaks bleeding out of the pool
+      for(let i=0;i<4;i++){ const a=Math.random()*Math.PI*2; const len=w*(0.32+Math.random()*0.2); for(let k=0;k<9;k++){ const t=k/9; const rr=w*0.15+t*len; const ww=(1-t)*8+1; g.strokeStyle=`rgba(30,2,3,${0.55*(1-t)+0.07})`; g.lineWidth=ww; g.beginPath(); g.moveTo(cx+Math.cos(a)*rr*0.95,cy+Math.sin(a)*rr*0.75); g.lineTo(cx+Math.cos(a)*(rr+len/9),cy+Math.sin(a)*(rr+len/9)*0.75); g.stroke() } }
+      // directional splatter with tails
+      for(let i=0;i<110;i++){ const a=Math.random()*Math.PI*2; const r=w*0.2+Math.pow(Math.random(),1.6)*w*0.3; const dx=cx+Math.cos(a)*r, dy=cy+Math.sin(a)*r*0.78; const rad=0.7+Math.random()*3.2; g.fillStyle=`rgba(36,2,4,${0.45+Math.random()*0.45})`; g.beginPath(); g.ellipse(dx,dy,rad*(1+Math.random()),rad*0.7,a,0,Math.PI*2); g.fill(); g.strokeStyle=`rgba(36,2,4,${0.2+Math.random()*0.25})`; g.lineWidth=Math.max(0.6,rad*0.5); g.beginPath(); g.moveTo(dx-Math.cos(a)*rad*3,dy-Math.sin(a)*rad*2.2); g.lineTo(dx,dy); g.stroke() }
+      // drip trail wandering away
+      let tx=cx+(Math.random()-0.5)*w*0.3, ty=cy+h*0.18; const da=Math.random()*Math.PI*2
+      for(let i=0;i<10;i++){ tx+=Math.cos(da+(Math.random()-0.5)*0.7)*w*0.055; ty+=Math.sin(da+(Math.random()-0.5)*0.7)*h*0.05; g.fillStyle=`rgba(30,2,3,${0.8-i*0.07})`; g.beginPath(); g.ellipse(tx,ty,2.5+Math.random()*3,1.8+Math.random()*2,Math.random(),0,Math.PI*2); g.fill() }
+      // tile grain showing through: speckle the pool so it reads soaked-in, not painted on
+      g.globalCompositeOperation='destination-out'
+      for(let i=0;i<110;i++){ const a=Math.random()*Math.PI*2, r=Math.random()*w*0.34; g.fillStyle=`rgba(0,0,0,${0.08+Math.random()*0.18})`; g.beginPath(); g.arc(cx+Math.cos(a)*r,cy+Math.sin(a)*r*0.78,0.6+Math.random()*2.2,0,Math.PI*2); g.fill() }
+      g.globalCompositeOperation='source-over'
+    },512,512)
+    const geo=new THREE.PlaneGeometry(s,s,22,22)
+    geo.rotateX(-Math.PI/2)
+    const pos=geo.attributes.position as THREE.BufferAttribute
+    for(let i=0;i<pos.count;i++){ const px=pos.getX(i)/(s/2), pz=pos.getZ(i)/(s/2); const d=Math.hypot(px,pz); const dome=Math.max(0,1-d*d); pos.setY(i, dome*0.008*(0.5+Math.random()*0.6)) }
+    geo.computeVertexNormals()
+    const mat=new THREE.MeshStandardMaterial({ map:tex, color:0x8a7468, transparent:true, depthWrite:false, roughness:0.62, metalness:0.02, polygonOffset:true, polygonOffsetFactor:-2, polygonOffsetUnits:-2 })
+    const m=new THREE.Mesh(geo,mat); m.rotation.y=Math.random()*Math.PI*2; m.position.set(x,0.015,z); m.receiveShadow=true; m.renderOrder=2; this.scene.add(m)
   }
   private corridorLight(x:number,z:number,intensity=0.7): void {
     const bulb=new THREE.Mesh(new THREE.BoxGeometry(1.4,0.08,0.3), new THREE.MeshStandardMaterial({color:0xd8e2d0,emissive:0xb9c9a8,emissiveIntensity:1.4})); bulb.position.set(x,3.05,z); this.scene.add(bulb)

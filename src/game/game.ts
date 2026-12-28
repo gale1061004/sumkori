@@ -215,7 +215,7 @@ export class Game {
     this.tutorialLook = 0
     this.tutorialStart.copy(this.world.spawn)
     this.hooks.hint(this.tutorial)
-    this.audio.setDrone(0.25)
+    this.audio.setScore(0.3, false)
     // intro story pauses gameplay briefly
     this.mode = 'story'
     this.hooks.story('story.intro.title', 'story.intro.body', () => {
@@ -400,7 +400,7 @@ export class Game {
     this.mode = 'ended'
     this.audio.play('caught')
     this.audio.play('scream')
-    this.audio.setDrone(0)
+    this.audio.stopMusic()
     this.cam.addShake(1)
     this.hooks.hurt()
     this.hooks.banner('banner.caught')
@@ -504,7 +504,7 @@ export class Game {
       if (!holdingBreath) this.audio.play(this.threatLevel > 0.5 ? 'breathOut' : 'breathIn')
     }
     const droneLevel = this.audio.silenced ? 0 : 0.08 + this.threatLevel * 0.5 + (chase ? 0.2 : 0)
-    this.audio.setDrone(droneLevel)
+    this.audio.setScore(droneLevel, chase)
     this.fluoroTimer -= dt
     if (this.fluoroTimer <= 0) { this.fluoroTimer = 5 + Math.random() * 7; this.audio.play('fluoroBuzz') }
     this.dripTimer -= dt
@@ -517,6 +517,7 @@ export class Game {
         if (!this.chaseActive) {
           this.chaseActive = true
           this.audio.play('stinger')
+          this.audio.play('shriek')
           this.hooks.banner('banner.chase')
           this.hooks.subtitle('subtitle.footsteps')
           this.cam.addShake(0.4)
@@ -535,6 +536,7 @@ export class Game {
         if (this.hiddenId) this.world.turnKnob(this.hiddenId, progress)
         if (progress > 0.15 && progress < 0.17) this.audio.play('doorKnob')
         if (progress > 0.55 && progress < 0.57) this.audio.play('doorScratch')
+        if (progress > 0.38 && progress < 0.4) this.audio.play('voice')
       },
       onDoorLeave: () => {
         if (this.hiddenId) this.world.resetKnobs()

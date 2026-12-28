@@ -122,5 +122,8 @@
   "subtitle.spark": "손전등에서 스파크가 튄다!",
   "subtitle.slam": "쾅! 문이 세게 닫힌다",
   "subtitle.giggle": "가까이서, 아이 웃음소리…",
-  "subtitle.knob": "문 손잡이가 천천히 돌아간다"
+  "subtitle.knob": "문 손잡이가 천천히 돌아간다",
+  "results.retryQuestion": "다시 하시겠습니까?",
+  "results.retryYes": "다시 하기",
+  "results.retryNo": "아니오, 그만한다"
 }

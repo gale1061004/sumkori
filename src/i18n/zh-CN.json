@@ -143,5 +143,8 @@
   "subtitle.spark": "The flashlight sparks!",
   "subtitle.slam": "SLAM! A door slams shut",
   "subtitle.giggle": "A child's laugh, very close…",
-  "subtitle.knob": "The door knob slowly turns"
+  "subtitle.knob": "The door knob slowly turns",
+  "results.retryQuestion": "再来一次？",
+  "results.retryYes": "再来一局",
+  "results.retryNo": "不，停在这里"
 }

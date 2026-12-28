@@ -122,5 +122,8 @@
   "subtitle.spark": "The flashlight sparks!",
   "subtitle.slam": "SLAM! A door slams shut",
   "subtitle.giggle": "A child's laugh, very close…",
-  "subtitle.knob": "The door knob slowly turns"
+  "subtitle.knob": "The door knob slowly turns",
+  "results.retryQuestion": "Play again?",
+  "results.retryYes": "Yes, try again",
+  "results.retryNo": "No, stop here"
 }
