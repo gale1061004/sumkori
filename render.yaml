@@ -5,7 +5,7 @@ services:
     name: sumkori
     runtime: node
     plan: free
-    buildCommand: pnpm install --frozen-lockfile && pnpm build
+    buildCommand: pnpm install --frozen-lockfile && pnpm build:render
     startCommand: node server/authoritative_server.mjs
     healthCheckPath: /health
     envVars:
