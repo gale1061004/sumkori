@@ -61,6 +61,11 @@ const gameState = page => page.evaluate(() => {
     flashlightOn: g['flashlightOn'],
     hidden: Boolean(g['hidden']),
     enemyState: g['enemy'].state,
+    atDoorNow: Boolean(g['enemy'].atDoorNow),
+    safeLevel: g['world'].safeRoomLevel,
+    shadowVisible: Boolean(g['world'].shadowFigure.visible),
+    flashAngle: g['flashlight'].angle,
+    battery: g['battery'],
     runPhase: g.run.phase,
     elapsed: g.run.elapsed,
     pos: { x: p.x, y: p.y, z: p.z },
@@ -83,7 +88,7 @@ async function teleport(page, x, z, parkEnemy) {
     p.set(x, 1.1, z)
     g['player'].teleport(p)
     g['cam'].reset(p, g['cam'].yaw)
-    if (parkEnemy) g['enemy'].position.set(17, 0, -13)
+    if (parkEnemy) { g['enemy'].position.set(17, 0, -13); if (g['enemy'].state !== 'dormant' && g['enemy'].state !== 'caught') g['enemy'].state = 'patrol' }
     for (let i = 0; i < 6; i += 1) g.step(1 / 60)
   }, { x, z, parkEnemy })
 }
@@ -94,7 +99,12 @@ async function pressInteract(page) {
 }
 
 async function closeStory(page, shot) {
-  await page.waitForSelector('[data-screen="story"].is-active', { timeout: 10_000 })
+  try { await page.waitForSelector('[data-screen="story"].is-active', { timeout: 10_000 }) }
+  catch (e) {
+    const st = await gameState(page).catch(() => null)
+    const act = await page.evaluate(() => document.querySelector('[data-screen].is-active')?.getAttribute('data-screen')).catch(() => '?')
+    throw new Error(`story modal never appeared (active=${act}, state=${JSON.stringify(st)})`)
+  }
   const title = await page.locator('.story-title').innerText()
   const body = await page.locator('.story-body').innerText()
   if (!title.trim() || body.trim().length < 20) throw new Error(`story modal empty: title="${title}" body=${body.length} chars`)
@@ -176,7 +186,23 @@ try {
   if (s.enemyState === 'dormant') throw new Error('enemy did not wake after power')
   console.log(`smoke: power ok, enemy=${s.enemyState}`)
 
+  // Flashlight cone narrows as the battery dies.
+  const parkTimer = setInterval(() => { page.evaluate(() => { const g=window.__game.game; if (g.mode==='playing') { g['enemy'].position.set(17,0,-13); if (g['enemy'].state!=='dormant'&&g['enemy'].state!=='caught') g['enemy'].state='patrol'; g['enemy'].group.visible=false } }).catch(()=>{}) }, 120)
+  try { await p2catchup(page) } finally { clearInterval(parkTimer) }
+  async function p2catchup(pg) {
+    await pg.evaluate(() => { const g=window.__game.game; g.run.timeLeft = Math.max(g.run.timeLeft, 600); g['battery']=12; g['enemy'].position.set(17,0,-13); g['enemy'].state='patrol'; g['enemy'].group.visible=false })
+    await pg.waitForTimeout(900)
+    await pg.evaluate(() => { const g=window.__game.game; g['enemy'].position.set(17,0,-13); g['enemy'].state='patrol'; g['enemy'].group.visible=false })
+    const st = await gameState(pg)
+    if (!(st.flashAngle < 0.34)) throw new Error(`flashlight cone should narrow on low battery (angle=${st.flashAngle})`)
+    await pg.evaluate(() => { const g=window.__game.game; g.run.timeLeft = Math.max(g.run.timeLeft, 600); g['battery']=100; g['enemy'].position.set(17,0,-13); g['enemy'].state='patrol'; g['enemy'].group.visible=false })
+    await pg.waitForTimeout(600)
+    console.log(`smoke: flashlight cone narrowed on low battery (angle=${st.flashAngle.toFixed(3)})`)
+  }
+
   // Diary 1 (ward 1).
+  const preDiary = await gameState(page)
+  console.log(`smoke: before diary1 mode=${preDiary.mode} run=${preDiary.runPhase} enemy=${preDiary.enemyState} pos=${JSON.stringify(preDiary.pos)}`)
   await teleport(page, -14.8, -9, true)
   await pressInteract(page)
   s = await closeStory(page, '07-story-diary1.png')
@@ -188,7 +214,8 @@ try {
   await pressInteract(page)
   s = await closeStory(page, '08-story-diary2.png')
   if (s.diaryCount !== 2) throw new Error(`diary2 count=${s.diaryCount}`)
-  console.log('smoke: diary2 ok')
+  if (!(s.safeLevel < 0.5)) throw new Error(`safe light should be failing after diary2 (level=${s.safeLevel})`)
+  console.log(`smoke: diary2 ok, safe light level=${s.safeLevel.toFixed(2)}`)
 
   // Diary 3 (operating room).
   await teleport(page, 0, 9.3, true)
@@ -245,13 +272,50 @@ try {
   if (s.mode !== 'playing' || s.runPhase !== 'playing') throw new Error(`first hide should survive (mode=${s.mode}, run=${s.runPhase}, enemy=${s.enemyState})`)
   console.log(`smoke: first hide survived, enemy=${s.enemyState}`)
 
-  // Leave, then hide in the SAME spot a second time — she has learned it.
+  // Leave, then hide in a FRESH wardrobe (office). She comes to the door,
+  // turns the knob and listens. Holding breath (Ctrl) lets her give up.
   await pressInteract(p2)
   s = await gameState(p2)
   if (s.hidden) throw new Error('exit hide did not register')
+  await teleport(p2, -9.2, -11.6, true)
   await pressInteract(p2)
   s = await gameState(p2)
   if (!s.hidden) throw new Error('second hide did not register')
+  // force timers so the door sequence starts immediately and deterministically
+  await p2.evaluate(() => {
+    const g = window.__game.game
+    const pp = g['player'].position
+    g['enemy'].position.set(pp.x + 1.2, 0, pp.z)
+    g['enemy'].state = 'search'
+    g['enemy'].group.visible = true
+    g['enemy'].doorHideId = g['hiddenId']
+    g['enemy'].doorPos.copy(pp)
+    g['silenceTimer'] = 0.1; g['shadowTimer'] = 0.1; g['sparkTimer'] = 0.1
+  })
+  await p2.keyboard.down('ControlLeft')
+  try {
+    await p2.waitForFunction(() => window.__game.game['enemy'].state === 'atDoor', null, { timeout: 10_000 })
+    console.log('smoke: she is at the door turning the knob')
+    await p2.screenshot({ path: `${out}/13b-atdoor.png` })
+    // hold breath through her whole linger (~7.5s) — she must leave, not catch
+    await p2.waitForFunction(() => !window.__game.game['enemy'].atDoorNow && window.__game.game['enemy'].state !== 'atDoor', null, { timeout: 20_000 })
+  } finally { await p2.keyboard.up('ControlLeft') }
+  s = await gameState(p2)
+  if (s.mode !== 'playing' || s.runPhase !== 'playing') throw new Error(`breath-hold should survive the door (mode=${s.mode}, run=${s.runPhase}, enemy=${s.enemyState})`)
+  console.log('smoke: breath-hold survived — she left the door')
+  await p2.screenshot({ path: `${out}/13c-afterdoor.png` })
+  // New horror systems fired during the linger?
+  const fx = await p2.evaluate(() => {
+    const g = window.__game.game
+    return { silenced: g['audio'].silenced, shadow: g['world'].shadowFigure.visible }
+  })
+  console.log(`smoke: horror fx during linger silenced=${fx.silenced} shadow=${fx.shadow}`)
+  // Now: hide a third time in the same spot and DON'T hold breath — she knows it.
+  await pressInteract(p2) // exit office wardrobe
+  await teleport(p2, -15.8, 12.5, true) // back to reception wardrobe (used once before)
+  await pressInteract(p2) // hide again (2nd use there, count>=2 -> learned)
+  s = await gameState(p2)
+  if (!s.hidden) throw new Error('third hide did not register')
   await p2.evaluate(() => {
     const g = window.__game.game
     const pp = g['player'].position

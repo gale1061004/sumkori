@@ -115,5 +115,12 @@
   "subtitle.whisper": "“숨소리… 들려.”",
   "subtitle.door": "문이 삐걱인다",
   "subtitle.radio": "라디오 잡음… 누군가 말한다",
-  "hud.nearest": "목표까지 {m}m"
+  "hud.nearest": "목표까지 {m}m",
+  "subtitle.silence": "모든 소리가 멈췄다…",
+  "subtitle.safeLight": "간호사실 불빛이 깜빡인다. 여긴 더 이상 안전하지 않다.",
+  "subtitle.doorLeave": "문 앞에서… 발걸음이 멀어진다",
+  "subtitle.spark": "손전등에서 스파크가 튄다!",
+  "subtitle.slam": "쾅! 문이 세게 닫힌다",
+  "subtitle.giggle": "가까이서, 아이 웃음소리…",
+  "subtitle.knob": "문 손잡이가 천천히 돌아간다"
 }

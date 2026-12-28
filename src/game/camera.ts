@@ -36,8 +36,8 @@ export class FollowCamera {
     this.update(target, { x: 0, y: 0 }, 1, true)
   }
 
-  update(target: THREE.Vector3, look: { x: number; y: number }, frameSeconds: number, snap = false, reducedMotion = false, speed = 0, crouching = false): void {
-    const targetFov = effectiveFov(C.fov, this.camera.aspect)
+  update(target: THREE.Vector3, look: { x: number; y: number }, frameSeconds: number, snap = false, reducedMotion = false, speed = 0, crouching = false, threat = 0): void {
+    const targetFov = Math.max(48, effectiveFov(C.fov, this.camera.aspect) - threat * 14)
     if (Math.abs(this.camera.fov - targetFov) > 1e-3) {
       this.camera.fov = targetFov
       this.camera.updateProjectionMatrix()

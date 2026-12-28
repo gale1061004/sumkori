@@ -7,7 +7,7 @@ export type Sfx =
   | 'ui' | 'pickup' | 'paper' | 'key' | 'door' | 'locked' | 'power' | 'battery'
   | 'flashlight' | 'stepWalk' | 'stepRun' | 'enemyStep' | 'breathIn' | 'breathOut'
   | 'heartbeat' | 'stinger' | 'scream' | 'whisper' | 'radio' | 'static'
-  | 'chaseHit' | 'caught' | 'win' | 'lose' | 'elevator'
+  | 'chaseHit' | 'caught' | 'win' | 'lose' | 'elevator' | 'doorKnob' | 'doorScratch' | 'drip' | 'fluoroBuzz' | 'spark' | 'doorSlam' | 'giggle'
 
 export class Audio {
   readonly ctx: AudioContext
@@ -17,6 +17,8 @@ export class Audio {
   private droneNodes: OscillatorNode[] = []
   private droneGain: GainNode | null = null
   private buffers = new Map<string, AudioBuffer>()
+  private silenceUntil = 0
+  private silenceGain: GainNode | null = null
 
   constructor() {
     this.ctx = new AudioContext()
@@ -25,11 +27,30 @@ export class Audio {
     this.sfx = this.ctx.createGain()
     this.music.connect(this.master)
     this.sfx.connect(this.master)
-    this.master.connect(this.ctx.destination)
+    // A gain stage before destination lets the game cut EVERYTHING to true
+    // silence (the dread "everything stops" beat) and fade it back in.
+    this.silenceGain = this.ctx.createGain()
+    this.silenceGain.gain.value = 1
+    this.master.connect(this.silenceGain).connect(this.ctx.destination)
   }
 
   unlock(): void {
     if (this.ctx.state === 'suspended') void this.ctx.resume()
+  }
+
+  /** Cut all sound to near-silence for `seconds`, then fade back. The held breath before she arrives. */
+  silence(seconds: number): void {
+    if (this.ctx.state !== 'running' || !this.silenceGain) return
+    const t = this.ctx.currentTime
+    this.silenceUntil = t + seconds
+    const g = this.silenceGain.gain
+    g.cancelScheduledValues(t)
+    g.setTargetAtTime(0.02, t, 0.08)
+    g.setTargetAtTime(1, t + seconds, 0.45)
+  }
+
+  get silenced(): boolean {
+    return this.ctx.currentTime < this.silenceUntil
   }
 
   /** Volumes in 0..1. */
@@ -125,6 +146,48 @@ export class Audio {
       case 'caught': this.tone(1400, 200, 1.1, 'sawtooth', 0.3); this.tone(900, 120, 1.1, 'square', 0.22, 0.05); this.noise(1.0, 0.3, 1800); break
       case 'win': [392, 523, 659, 784].forEach((f, i) => this.tone(f, f * 1.01, 0.5, 'triangle', 0.16, i * 0.16)); break
       case 'lose': [330, 262, 196, 147].forEach((f, i) => this.tone(f, f * 0.97, 0.6, 'sine', 0.18, i * 0.2)); break
+      case 'doorKnob':
+        // A knob turning very slowly: metallic ticks that creep down in pitch.
+        for (let i = 0; i < 5; i++) {
+          this.noise(0.06, 0.16 - i * 0.015, 3400 - i * 350, i * 0.42, 'bandpass', 8)
+          this.tone(720 - i * 70, 500 - i * 40, 0.09, 'square', 0.05, i * 0.42)
+        }
+        this.tone(160, 110, 0.35, 'sine', 0.1, 2.1)
+        break
+      case 'doorScratch':
+        this.noise(0.7, 0.13, 900, 0, 'bandpass', 5)
+        this.noise(0.5, 0.1, 1300, 0.75, 'bandpass', 5)
+        this.tone(240, 180, 0.4, 'sawtooth', 0.05, 0.1)
+        break
+      case 'drip':
+        this.tone(1150, 700, 0.09, 'sine', 0.07)
+        this.noise(0.05, 0.05, 2600, 0, 'bandpass', 2)
+        break
+      case 'fluoroBuzz':
+        this.tone(120, 118, 0.5, 'square', 0.035)
+        this.noise(0.45, 0.05, 4200, 0, 'highpass')
+        break
+      case 'spark':
+        for (let i = 0; i < 6; i++) {
+          this.noise(0.03, 0.22 - i * 0.02, 5200 - i * 400, i * 0.07, 'highpass')
+          this.tone(2400 - i * 220, 1800 - i * 180, 0.04, 'square', 0.07, i * 0.07)
+        }
+        this.tone(90, 55, 0.25, 'sawtooth', 0.18, 0.02)
+        break
+      case 'doorSlam':
+        this.tone(85, 38, 0.5, 'sine', 0.55)
+        this.noise(0.35, 0.4, 700, 0, 'lowpass')
+        this.noise(0.12, 0.25, 2600, 0.02, 'bandpass', 2)
+        this.tone(320, 180, 0.2, 'square', 0.12, 0.03)
+        break
+      case 'giggle':
+        // a child's laugh, detuned and slowed — wrong in a way you feel before you hear it
+        for (let i = 0; i < 4; i++) {
+          this.tone(880 + i * 60, 1320 + i * 40, 0.11, 'sine', 0.1, i * 0.16)
+          this.tone(1760 + i * 80, 2100, 0.07, 'triangle', 0.04, i * 0.16 + 0.03)
+        }
+        this.noise(0.5, 0.06, 3000, 0.1, 'bandpass', 3)
+        break
     }
   }
 

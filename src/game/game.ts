@@ -83,6 +83,13 @@ export class Game {
   private heartTimer = 0
   private whisperTimer = 20
   private idleTimer = 0
+  private fluoroTimer = 4
+  private dripTimer = 9
+  private silenceTimer = 26
+  private shadowTimer = 18
+  private scareTimer = 14
+  private sparkTimer = 7
+  private safeWarned = false
   private chaseActive = false
   private tutorial: Hint | null = null
   private tutorialLook = 0
@@ -184,6 +191,12 @@ export class Game {
     this.hidden = null; this.hiddenId = null
     this.breathHold = 0; this.sprintExhausted = false
     this.chaseActive = false; this.threatLevel = 0
+    this.fluoroTimer = 4; this.dripTimer = 9
+    this.silenceTimer = 26; this.shadowTimer = 18; this.scareTimer = 14; this.sparkTimer = 7; this.safeWarned = false
+    this.world.safeRoomLevel = 1
+    this.world.hideShadowNow()
+    this.world.resetKnobs()
+    this.enemy.atDoorNow = false
     this.picked.clear()
     for (const b of this.batteries) { b.taken = false; b.mesh.visible = true }
     for (const [, m] of this.pickupMeshes) m.visible = true
@@ -285,6 +298,14 @@ export class Game {
     this.run = { ...res.state, phase: 'playing' }
     this.diaryCount++
     this.audio.play('paper')
+    this.world.safeRoomLevel = Math.max(0, 1 - this.diaryCount * 0.34)
+    if (this.diaryCount === 2 && !this.safeWarned) {
+      this.safeWarned = true
+      this.hooks.subtitle('subtitle.safeLight')
+      this.audio.play('fluoroBuzz')
+    }
+    // reading a diary rattles the flashlight
+    this.sparkTimer = Math.min(this.sparkTimer, 0.8)
     const titleKey = kind === 'diary1' ? 'story.diary1.title' : kind === 'diary2' ? 'story.diary2.title' : 'story.diary3.title'
     const bodyKey = kind === 'diary1' ? 'story.diary1.body' : kind === 'diary2' ? 'story.diary2.body' : 'story.diary3.body'
     this.showStory(titleKey, bodyKey, () => {
@@ -320,6 +341,9 @@ export class Game {
       this.enemy.notePlayerHid(hide.id, hide.pos)
       this.audio.play('door')
       this.hooks.subtitle('subtitle.door')
+      if (this.enemy.state !== 'dormant' && this.enemy.state !== 'caught') {
+        this.enemy.comeToDoor(hide.id, hide.pos)
+      }
       if (this.enemy.hideMemory.get(hide.id)! >= 2) {
         this.hooks.banner('banner.learned')
       }
@@ -479,10 +503,15 @@ export class Game {
       this.idleTimer = holdingBreath ? 2.5 : 1.8
       if (!holdingBreath) this.audio.play(this.threatLevel > 0.5 ? 'breathOut' : 'breathIn')
     }
-    this.audio.setDrone(0.2 + this.threatLevel * 0.65 + (chase ? 0.25 : 0))
+    const droneLevel = this.audio.silenced ? 0 : 0.08 + this.threatLevel * 0.5 + (chase ? 0.2 : 0)
+    this.audio.setDrone(droneLevel)
+    this.fluoroTimer -= dt
+    if (this.fluoroTimer <= 0) { this.fluoroTimer = 5 + Math.random() * 7; this.audio.play('fluoroBuzz') }
+    this.dripTimer -= dt
+    if (this.dripTimer <= 0) { this.dripTimer = 3 + Math.random() * 6; this.audio.play('drip') }
 
     // enemy
-    this.enemy.step(dt, this.player.position, !!this.hidden, this.hiddenId, {
+    this.enemy.step(dt, this.player.position, !!this.hidden, this.hiddenId, Boolean(holdingBreath), {
       onCaught: () => this.onCaught(),
       onChaseStart: () => {
         if (!this.chaseActive) {
@@ -502,8 +531,46 @@ export class Game {
         if (vol > 0.8) this.hooks.subtitle('subtitle.enemyNear')
       },
       onWhisper: () => { this.audio.play('whisper'); this.hooks.subtitle('subtitle.whisper') },
+      onKnob: (progress) => {
+        if (this.hiddenId) this.world.turnKnob(this.hiddenId, progress)
+        if (progress > 0.15 && progress < 0.17) this.audio.play('doorKnob')
+        if (progress > 0.55 && progress < 0.57) this.audio.play('doorScratch')
+      },
+      onDoorLeave: () => {
+        if (this.hiddenId) this.world.resetKnobs()
+        this.hooks.subtitle('subtitle.doorLeave')
+      },
     })
     if (this.mode === 'ended') return
+
+    // The held breath: everything cuts to silence.
+    this.silenceTimer -= dt
+    if (this.silenceTimer <= 0 && this.enemy.state !== 'dormant' && this.enemy.state !== 'chase') {
+      this.silenceTimer = 24 + Math.random() * 22
+      this.audio.silence(2.6)
+      this.hooks.subtitle('subtitle.silence')
+      this.cam.addShake(0.12)
+    }
+    this.shadowTimer -= dt
+    if (this.shadowTimer <= 0 && this.enemy.state !== 'dormant' && !this.hidden) {
+      this.shadowTimer = 20 + Math.random() * 26
+      this.showCorridorShadow()
+    }
+    // Sudden scares: light dies, a slam, a laugh too close.
+    this.scareTimer -= dt
+    if (this.scareTimer <= 0 && this.enemy.state !== 'dormant') {
+      this.scareTimer = 18 + Math.random() * 24
+      this.doScare()
+    }
+    // Flashlight sputters and sparks when it is weak or she is near.
+    this.sparkTimer -= dt
+    if (this.sparkTimer <= 0 && this.flashlightOn) {
+      this.sparkTimer = this.battery < 30 || this.threatLevel > 0.5 ? 2.5 + Math.random() * 4 : 8 + Math.random() * 10
+      this.audio.play('spark')
+      this.audio.play('static')
+      this.cam.addShake(0.18)
+      this.hooks.subtitle('subtitle.spark')
+    }
 
     // ambient random events (pacing: quiet then dread)
     this.whisperTimer -= dt
@@ -526,6 +593,39 @@ export class Game {
 
     // HUD push (throttled by render loop reading hudState)
     this.pushHud()
+  }
+
+  private showCorridorShadow(): void {
+    const p = this.player.position
+    const fx = -Math.sin(this.cam.yaw), fz = -Math.cos(this.cam.yaw)
+    const dist = 13 + Math.random() * 4
+    let x = p.x + fx * dist
+    let z = p.z + fz * dist
+    x = THREE.MathUtils.clamp(x, -17.4, 17.4)
+    z = THREE.MathUtils.clamp(z, -13.4, 13.4)
+    if (this.world.isBlocked(x, z, 0.6)) return
+    this.world.showShadow(x, z, this.cam.yaw + Math.PI, 2.6 + Math.random() * 1.4)
+  }
+
+  private doScare(): void {
+    const roll = Math.random()
+    if (roll < 0.34) {
+      // flashlight dies for a beat, then sputters back
+      this.flashlightOn = false
+      this.audio.play('spark')
+      window.setTimeout(() => { if (this.mode === 'playing' && this.battery > 0) { this.flashlightOn = true; this.audio.play('flashlight') } }, 900 + Math.random() * 700)
+      this.hooks.subtitle('subtitle.spark')
+    } else if (roll < 0.67) {
+      this.audio.play('doorSlam')
+      this.cam.addShake(0.55)
+      this.hooks.subtitle('subtitle.slam')
+    } else {
+      this.audio.play('giggle')
+      this.audio.play('whisper')
+      this.cam.addShake(0.3)
+      this.hooks.subtitle('subtitle.giggle')
+      this.showCorridorShadow()
+    }
   }
 
   private updateTutorial(): void {
@@ -593,12 +693,22 @@ export class Game {
       }
       const speed = this.mode === 'playing' ? this.player.speed : 0
       const crouching = this.mode === 'playing' && this.input.held('crouch')
-      this.cam.update(target, look, frameSeconds, false, this.reducedMotion, speed, crouching || !!this.hidden)
+      this.cam.update(target, look, frameSeconds, false, this.reducedMotion, speed, crouching || !!this.hidden, this.mode === 'playing' ? this.threatLevel : 0)
     }
 
     // flashlight follows camera
-    const flicker = this.battery < 18 && this.flashlightOn ? (Math.random() < 0.12 ? 0.25 : 1) : 1
-    const intensity = this.flashlightOn && this.battery > 0 ? 34 * flicker : 0
+    const critical = this.battery < 18 && this.flashlightOn
+    const lowBattery = this.battery < 35 && this.flashlightOn
+    const nearHer = this.threatLevel > 0.55 && this.flashlightOn
+    let flicker = 1
+    if (critical) flicker = Math.random() < 0.22 ? 0.08 : Math.random() < 0.3 ? 0.45 : 1
+    else if (lowBattery) flicker = Math.random() < 0.08 ? 0.3 : 1
+    else if (nearHer) flicker = Math.random() < 0.1 ? 0.35 : 1
+    const cone = this.battery >= 50 ? 1 : THREE.MathUtils.clamp(0.45 + this.battery / 100, 0.45, 1)
+    // Inside a hiding place the beam only leaks through the door gap — never a full blast.
+    const hiddenDim = this.hidden ? 0.08 : 1
+    const intensity = this.flashlightOn && this.battery > 0 ? 34 * flicker * hiddenDim : 0
+    this.flashlight.angle += (0.42 * cone - this.flashlight.angle) * Math.min(1, frameSeconds * 3)
     this.flashlight.intensity += (intensity - this.flashlight.intensity) * Math.min(1, frameSeconds * 14)
     const camPos = this.cam.camera.position
     const dir = new THREE.Vector3()
@@ -608,7 +718,7 @@ export class Game {
     this.flashTarget.position.copy(camPos).addScaledVector(dir, 12)
     this.flashlight.target = this.flashTarget
     this.ambientBoost.position.copy(target).setY(1.8)
-    this.ambientBoost.intensity = this.flashlightOn ? 0.22 : 0.5
+    this.ambientBoost.intensity = this.hidden ? 0.04 : this.flashlightOn ? 0.22 : 0.5
 
     // pickup bob/spin
     for (const [, m] of this.pickupMeshes) {
@@ -616,7 +726,8 @@ export class Game {
     }
     for (const b of this.batteries) if (!b.taken) b.mesh.rotation.y += frameSeconds * 1.2
 
-    this.enemy.animate(frameSeconds)
+    this.enemy.animate(frameSeconds, this.mode === 'playing' ? this.player.position : undefined)
+    this.world.tickShadow(frameSeconds)
     this.world.update(frameSeconds)
     this.renderer.render(this.world.scene, this.cam.camera)
   }

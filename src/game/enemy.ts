@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import type { World } from './world'
 
-export type EnemyState = 'dormant' | 'patrol' | 'hunt' | 'chase' | 'search' | 'checkHide' | 'caught'
+export type EnemyState = 'dormant' | 'patrol' | 'hunt' | 'chase' | 'search' | 'checkHide' | 'atDoor' | 'caught'
 export type EnemyEvents = {
   onCaught(): void
   onChaseStart(): void
@@ -9,6 +9,10 @@ export type EnemyEvents = {
   onLearned(hideId: string): void
   onStep(volume: number): void
   onWhisper(): void
+  /** She is standing at the player's hiding place, turning the knob. progress 0..1. */
+  onKnob(progress: number): void
+  /** She lingered at the door and is leaving without you. */
+  onDoorLeave(): void
 }
 
 const PATROL_POINTS = [
@@ -108,6 +112,15 @@ export class Enemy {
   private whisperTimer = 14
   private searchTimer = 0
   private checkTimer = 0
+  /** Seconds she has spent standing at the player's door, turning the knob. */
+  doorTimer = 0
+  /** Seconds the player has actually held their breath during this linger. */
+  doorHeld = 0
+  /** True while she is at the player's door (not merely passing). */
+  atDoorNow = false
+  private doorHideId: string | null = null
+  private doorPos = new THREE.Vector3()
+  private knobSoundTimer = 0
   private pendingHideId: string | null = null
   private lastKnown = new THREE.Vector3()
   /** Learning: hide spots the player used, and how often. */
@@ -120,6 +133,7 @@ export class Enemy {
   private armL!: THREE.Group
   private armR!: THREE.Group
   private hair!: THREE.Mesh
+  private readonly silhouetteMats: THREE.MeshStandardMaterial[] = []
   private t = 0
 
   constructor(private readonly world: World, private readonly grid: PathGrid) {
@@ -130,9 +144,10 @@ export class Enemy {
   }
 
   private buildModel(): void {
-    const dressMat = new THREE.MeshStandardMaterial({ color: 0xb9b3a4, roughness: 1 })
-    const skinMat = new THREE.MeshStandardMaterial({ color: 0xcac2b2, roughness: 0.85 })
-    const hairMat = new THREE.MeshStandardMaterial({ color: 0x0d0c0c, roughness: 1 })
+    const dressMat = new THREE.MeshStandardMaterial({ color: 0xb9b3a4, roughness: 1, transparent: true })
+    const skinMat = new THREE.MeshStandardMaterial({ color: 0xcac2b2, roughness: 0.85, transparent: true })
+    const hairMat = new THREE.MeshStandardMaterial({ color: 0x0d0c0c, roughness: 1, transparent: true })
+    this.silhouetteMats.push(dressMat, skinMat, hairMat)
     const dress = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.52, 1.25, 14), dressMat)
     dress.position.y = 0.72
     const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.3, 0.45, 12), dressMat)
@@ -169,6 +184,10 @@ export class Enemy {
     badge.position.set(0.1, 1.5, -0.26)
     this.bodyParts.add(dress, torso, this.headMesh, this.hair, hairBack, this.armL, this.armR, badge)
     this.bodyParts.traverse(o => { if (o instanceof THREE.Mesh) o.castShadow = true })
+    // Fade the badge too once it is inside the silhouette set.
+    const badgeMat = badge.material as THREE.MeshStandardMaterial
+    badgeMat.transparent = true
+    this.silhouetteMats.push(badgeMat)
   }
 
   wake(): void {
@@ -178,6 +197,21 @@ export class Enemy {
     this.setTarget(PATROL_POINTS[this.patrolIdx])
   }
 
+  /**
+   * Send her to stand outside the hiding place the player just entered.
+   * She lingers, turns the knob slowly, and only catches the player if they
+   * keep breathing (not holding breath) while she works the handle.
+   */
+  comeToDoor(hideId: string, hidePos: THREE.Vector3): void {
+    if (this.state === 'dormant' || this.state === 'caught' || this.state === 'atDoor') return
+    this.doorHideId = hideId
+    this.doorPos.copy(hidePos)
+    this.doorTimer = 0
+    this.atDoorNow = false
+    this.state = 'search'
+    this.setTarget(hidePos)
+  }
+
   /** Player made noise at `pos` with loudness 0..1 (run=1, walk=0.5). */
   hearNoise(pos: THREE.Vector3, loudness: number): void {
     if (this.state === 'dormant' || this.state === 'caught') return
@@ -185,7 +219,7 @@ export class Enemy {
     const hearRange = loudness > 0.8 ? 26 : loudness > 0.4 ? 15 : 8
     if (dist > hearRange) return
     this.lastKnown.copy(pos)
-    if (this.state !== 'chase') {
+    if (this.state !== 'chase' && this.state !== 'atDoor') {
       this.state = 'search'
       this.searchTimer = 0
       this.setTarget(pos)
@@ -201,7 +235,7 @@ export class Enemy {
   }
 
   /** Called every fixed step. */
-  step(dt: number, playerPos: THREE.Vector3, playerHidden: boolean, playerHiddenId: string | null, events: EnemyEvents): void {
+  step(dt: number, playerPos: THREE.Vector3, playerHidden: boolean, playerHiddenId: string | null, holdingBreath: boolean, events: EnemyEvents): void {
     this.t += dt
     if (this.state === 'dormant' || this.state === 'caught') return
 
@@ -211,7 +245,7 @@ export class Enemy {
     const canSee = los && distToPlayer < seeRange
 
     // --- state transitions ---
-    if (canSee && this.state !== 'chase') {
+    if (canSee && this.state !== 'chase' && this.state !== 'atDoor') {
       this.state = 'chase'
       events.onChaseStart()
       this.loseTimer = 0
@@ -244,22 +278,55 @@ export class Enemy {
       events.onCaught()
       return
     }
-    // hiding but she knows this spot (used twice before) -> pull out
-    if (playerHidden && playerHiddenId && (this.hideMemory.get(playerHiddenId) ?? 0) >= 2 && distToPlayer < 2.4) {
+    // hiding but she knows this spot (used twice before) -> pull out,
+    // unless the door sequence below is already playing out at this spot
+    if (playerHidden && playerHiddenId && this.doorHideId !== playerHiddenId && (this.hideMemory.get(playerHiddenId) ?? 0) >= 2 && distToPlayer < 2.4) {
       this.state = 'caught'
       events.onCaught()
       return
     }
-    // checkHide arrival: she inspects the wardrobe
+    // --- at the player's door: linger, turn the knob, listen for breathing ---
+    if (playerHidden && playerHiddenId && this.doorHideId === playerHiddenId && !this.atDoorNow) {
+      const d = Math.hypot(this.doorPos.x - this.position.x, this.doorPos.z - this.position.z)
+      if (d < 2.6) { this.atDoorNow = true; this.state = 'atDoor'; this.doorTimer = 0; this.doorHeld = 0; this.knobSoundTimer = 0; this.path = []; this.pathIdx = 0; this.speedNow = 0 }
+    }
+    if (this.state === 'atDoor' && playerHidden && playerHiddenId === this.doorHideId) {
+      // Holding breath pauses her progress; breathing lets it creep forward fast.
+      if (holdingBreath) this.doorHeld += dt
+      else this.doorTimer += dt * 2.2
+      // Face the wardrobe and stay put — the terror is that she does not leave.
+      const faceYaw = Math.atan2(-(this.doorPos.x - this.position.x), -(this.doorPos.z - this.position.z))
+      let fd = (faceYaw - this.group.rotation.y) % (Math.PI * 2)
+      if (fd > Math.PI) fd -= Math.PI * 2
+      if (fd < -Math.PI) fd += Math.PI * 2
+      this.group.rotation.y += fd * Math.min(1, dt * 3)
+      this.speedNow = 0
+      // The knob turns in slow stages; each stage she listens.
+      const progress = Math.min(1, Math.max(this.doorTimer, this.doorHeld * 0.8) / 5.2)
+      events.onKnob(progress)
+      this.knobSoundTimer -= dt
+      if (this.knobSoundTimer <= 0) { this.knobSoundTimer = 1.1; events.onWhisper() }
+      // Breathing gives you away; holding through most of the linger makes her leave.
+      // A learned spot never lets her leave — only slipping out saves you there.
+      const learnedSpot = (this.hideMemory.get(playerHiddenId ?? '') ?? 0) >= 2
+      if (this.doorTimer > 5.2) { this.state = 'caught'; this.atDoorNow = false; events.onCaught(); return }
+      if (!learnedSpot && this.doorHeld > 4.0) {
+        this.atDoorNow = false; this.doorHideId = null; this.state = 'search'; this.searchTimer = 0
+        this.setTarget(this.lastKnown)
+        events.onDoorLeave()
+      }
+      return
+    }
+    if (this.state === 'atDoor') {
+      // Player left the hiding place while she was at the door.
+      this.atDoorNow = false; this.doorHideId = null; this.state = 'search'; this.searchTimer = 0
+      this.setTarget(this.lastKnown)
+    }
+    // checkHide arrival: she inspects the wardrobe (only when she does NOT know you are inside)
     if (this.state === 'checkHide' && this.pendingHideId) {
       const spot = this.world.hideSpots.find(h => h.id === this.pendingHideId)
       if (spot && Math.hypot(spot.pos.x - this.position.x, spot.pos.z - this.position.z) < 1.6) {
         this.checkTimer += dt
-        if (playerHidden && playerHiddenId === this.pendingHideId && this.checkTimer > 0.8) {
-          this.state = 'caught'
-          events.onCaught()
-          return
-        }
         if (this.checkTimer > 2.2) {
           this.state = 'search'; this.searchTimer = 0; this.pendingHideId = null
           this.setTarget(this.lastKnown)
@@ -347,7 +414,7 @@ export class Enemy {
   }
 
   /** Render-side animation: sway, head tilt, arm reach in chase. */
-  animate(frameSeconds: number): void {
+  animate(frameSeconds: number, playerPos?: THREE.Vector3): void {
     this.group.position.copy(this.position)
     const moving = this.speedNow > 0.2
     const sway = moving ? Math.sin(this.walkPhase) * 0.045 : Math.sin(this.t * 0.7) * 0.02
@@ -360,6 +427,20 @@ export class Enemy {
     const reach = this.state === 'chase' ? -1.15 : moving ? -0.25 + Math.sin(this.walkPhase) * 0.18 : -0.1 + Math.sin(this.t * 0.8) * 0.06
     this.armL.rotation.x += (reach - this.armL.rotation.x) * Math.min(1, frameSeconds * 5)
     this.armR.rotation.x += ((reach * 0.9) - this.armR.rotation.x) * Math.min(1, frameSeconds * 5)
+    // At the door she raises one hand to the knob.
+    if (this.state === 'atDoor') {
+      const p = Math.min(1, this.doorTimer / 5.2)
+      this.armR.rotation.x += ((-0.55 - p * 0.5) - this.armR.rotation.x) * Math.min(1, frameSeconds * 4)
+    }
+    // Silhouette rule: from far away she is only a dark shape in the fog.
+    // Her face and dress resolve only when she is close or chasing.
+    if (playerPos) {
+      const d = Math.hypot(playerPos.x - this.position.x, playerPos.z - this.position.z)
+      const resolve = this.state === 'chase' || this.state === 'atDoor' || this.state === 'caught'
+        ? 1
+        : THREE.MathUtils.clamp((10 - d) / 6, 0.12, 1)
+      for (const m of this.silhouetteMats) m.opacity = resolve
+    }
     this.group.visible = this.state !== 'dormant'
   }
 

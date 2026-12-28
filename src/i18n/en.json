@@ -115,5 +115,12 @@
   "subtitle.whisper": "“I can hear you breathing.”",
   "subtitle.door": "A door creaks",
   "subtitle.radio": "Radio static… someone is speaking",
-  "hud.nearest": "{m}m to objective"
+  "hud.nearest": "{m}m to objective",
+  "subtitle.silence": "Every sound stops…",
+  "subtitle.safeLight": "The nurses' station light flickers. Nowhere is safe anymore.",
+  "subtitle.doorLeave": "At the door… footsteps drift away",
+  "subtitle.spark": "The flashlight sparks!",
+  "subtitle.slam": "SLAM! A door slams shut",
+  "subtitle.giggle": "A child's laugh, very close…",
+  "subtitle.knob": "The door knob slowly turns"
 }
