@@ -200,6 +200,9 @@ legend { padding: 0 8px; color: var(--dim); font-size: 12px; letter-spacing: 0.1
 .mp-head h2 { font-size: 20px; letter-spacing: 0.14em; margin-right: auto; }
 .mp-status { color: var(--dim); font-size: 13px; }
 .mp-coins { color: #e8d27a; font-weight: 700; }
+.mp-notice { display: flex; align-items: center; gap: 10px; margin-top: 12px; padding: 10px 12px; border: 1px solid rgba(200,30,46,0.55); background: rgba(138,20,32,0.22); color: #ffd9de; font-size: 13px; }
+.mp-notice[hidden] { display: none; }
+.mp-notice span { flex: 1; }
 .mp-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 18px; margin-top: 14px; }
 .mp-col h3 { font-size: 14px; letter-spacing: 0.16em; color: var(--paper); margin: 10px 0 8px; }
 .mp-dim { color: var(--dim); font-size: 12px; }

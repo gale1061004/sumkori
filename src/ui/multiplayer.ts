@@ -76,6 +76,7 @@ export class MultiplayerUi {
       wrong_password: '비밀번호가 틀렸습니다', room_not_found: '방을 찾을 수 없습니다', room_full: '방이 가득 찼습니다',
       host_only: '방장만 할 수 있습니다', insufficient_coins: '코인이 부족합니다', not_owned: '보유하지 않은 아이템입니다',
       build_mismatch: '클라이언트 버전이 서버와 다릅니다. 새로고침해주세요', rate_limited: '너무 빠르게 전송했습니다',
+      server_unreachable: '멀티 서버에 연결하지 못했습니다. 서버가 실행 중인지 확인하세요 (Render 배포 필요). 방 만들기는 서버가 켜지면 자동으로 전송됩니다.',
     }
     return map[code] ?? code
   }
@@ -160,6 +161,10 @@ export class MultiplayerUi {
         <span class="mp-coins" data-mp="coins">🪙 0</span>
         <button class="btn btn-small" data-mp-action="close">닫기</button>
       </div>
+      <div class="mp-notice" data-mp="notice" hidden>
+        <span data-mp="notice-text"></span>
+        <button class="btn btn-small" data-mp-action="reconnect">다시 연결</button>
+      </div>
       <div class="mp-grid">
         <section class="mp-col">
           <h3>방 목록</h3>
@@ -204,6 +209,20 @@ export class MultiplayerUi {
     s.textContent = map[this.net.status] ?? this.net.status
     const c = this.el('[data-mp="coins"]'); if (c) c.textContent = `🪙 ${this.coins.toLocaleString()}`
     const mic = this.el('[data-mp-action="mic"]'); if (mic) mic.textContent = this.micOn ? '마이크 끄기' : '마이크 켜기'
+    const notice = this.el('[data-mp="notice"]')
+    const noticeText = this.el('[data-mp="notice-text"]')
+    if (notice && noticeText) {
+      if (this.net.status === 'disconnected') {
+        notice.hidden = false
+        noticeText.textContent = '멀티 서버에 연결하지 못했습니다. 방 만들기를 누른 상태면 서버가 켜지는 대로 자동으로 만들어집니다. 서버 배포(Render)가 필요합니다.'
+      } else if (this.net.status === 'connecting') {
+        notice.hidden = false
+        noticeText.textContent = '서버에 연결하는 중입니다…'
+      } else {
+        notice.hidden = true
+        noticeText.textContent = ''
+      }
+    }
   }
   private renderRooms() {
     const ul = this.el('[data-mp="rooms"]'); if (!ul) return
@@ -292,7 +311,16 @@ export class MultiplayerUi {
       if (!t) return
       const a = t.dataset.mpAction
       if (a === 'close') this.hide()
-      else if (a === 'create') this.net.createRoom(this.val('[data-mp="create-name"]') || '비밀 복도', (this.root.querySelector('[data-mp="create-private"]') as HTMLInputElement)?.checked ?? false, this.val('[data-mp="create-pw"]'))
+      else if (a === 'reconnect') {
+        this.net.reconnect()
+        this.chatLog.push({ name: '시스템', text: '서버에 다시 연결하는 중입니다…', mine: false })
+        this.render()
+      }
+      else if (a === 'create') {
+        this.net.createRoom(this.val('[data-mp="create-name"]') || '비밀 복도', (this.root.querySelector('[data-mp="create-private"]') as HTMLInputElement)?.checked ?? false, this.val('[data-mp="create-pw"]'))
+        this.chatLog.push({ name: '시스템', text: this.net.status === 'connected' ? '방을 만들고 있습니다…' : '서버 연결 대기 중입니다. 연결되면 자동으로 방을 만듭니다…', mine: false })
+        this.render()
+      }
       else if (a === 'join-code') this.net.joinRoom(this.val('[data-mp="join-code"]'), this.val('[data-mp="join-pw"]'))
       else if (a === 'chat-send') this.sendChat()
       else if (a === 'mic') void this.toggleMic()

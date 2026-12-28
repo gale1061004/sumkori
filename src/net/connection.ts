@@ -58,9 +58,15 @@ export class NetConnection {
   private listeners = new Set<(e: NetEvent) => void>()
   private poseSeq = 0
   private reconnectTimer: number | undefined
+  private connectTimer: number | undefined
   private closedByUser = false
   private url: string | null = null
   private name = 'PLAYER'
+  private welcomed = false
+  private pending: unknown[] = []
+  private failedAttempts = 0
+  private unreachableNotified = false
+  private connectPromise: Promise<void> | null = null
 
   on(fn: (e: NetEvent) => void): () => void { this.listeners.add(fn); return () => this.listeners.delete(fn) }
   private emit(e: NetEvent) { for (const fn of this.listeners) { try { fn(e) } catch {} } }
@@ -76,11 +82,32 @@ export class NetConnection {
     } catch { return crypto.randomUUID?.() ?? `${Date.now()}` }
   }
 
-  async connect(name: string): Promise<void> {
-    this.name = name || 'PLAYER'
+  connect(name: string): Promise<void> {
+    // resolveServerUrl()가 비동기라, 로비 표시(listRooms)와 방 생성 등이 동시에 connect()를 부르면
+    // 소켓이 여러 개 생기고 먼저 만든 소켓의 close가 건강한 소켓을 끊어 방 생성이 유실됐다.
+    if (this.connectPromise) return this.connectPromise
+    this.connectPromise = (async () => {
+      this.name = name || this.name || 'PLAYER'
+      this.closedByUser = false
+      this.failedAttempts = 0
+      this.unreachableNotified = false
+      this.url = await resolveServerUrl()
+      if (!this.url) { this.setStatus('disconnected'); return }
+      this.open()
+    })().finally(() => { this.connectPromise = null })
+    return this.connectPromise
+  }
+
+  /** 실패 횟수를 초기화하고 즉시 다시 연결한다 (UI의 다시 연결 버튼용). */
+  reconnect(name?: string): void {
+    if (name) this.name = name
     this.closedByUser = false
-    this.url = await resolveServerUrl()
-    if (!this.url) { this.setStatus('disconnected'); return }
+    this.failedAttempts = 0
+    this.unreachableNotified = false
+    this.welcomed = false
+    window.clearTimeout(this.reconnectTimer)
+    if (this.connectPromise) return
+    if (!this.url) { void this.connect(this.name); return }
     this.open()
   }
 
@@ -90,30 +117,51 @@ export class NetConnection {
     try { this.ws?.close() } catch {}
     const ws = new WebSocket(this.url)
     this.ws = ws
+    this.welcomed = false
+    window.clearTimeout(this.connectTimer)
+    this.connectTimer = window.setTimeout(() => {
+      if (this.ws === ws && !this.welcomed) { try { ws.close() } catch {} }
+    }, 8000)
     ws.onopen = () => {
+      if (this.ws !== ws) return
       this.setStatus('connected')
       this.sendRaw({ t: 'hello', build: BUILD, token: this.storageToken(), name: this.name })
     }
     ws.onmessage = ev => {
+      if (this.ws !== ws) return
       let msg: Record<string, unknown>
       try { msg = JSON.parse(String(ev.data)) } catch { return }
       this.dispatch(msg)
     }
     ws.onclose = () => {
-      if (this.ws === ws) this.ws = null
+      // 오래된(대체된) 소켓의 종료는 현재 연결에 영향을 주면 안 된다.
+      if (this.ws !== ws) return
+      this.ws = null
+      this.welcomed = false
+      window.clearTimeout(this.connectTimer)
       if (this.closedByUser) { this.setStatus('idle'); return }
       this.setStatus('disconnected')
+      this.failedAttempts += 1
+      if (this.failedAttempts >= 3 && !this.unreachableNotified) {
+        this.unreachableNotified = true
+        this.emit({ type: 'error', error: 'server_unreachable' })
+      }
       window.clearTimeout(this.reconnectTimer)
-      this.reconnectTimer = window.setTimeout(() => { if (!this.closedByUser) this.open() }, 2500)
+      this.reconnectTimer = window.setTimeout(() => { if (!this.closedByUser && this.status === 'disconnected') this.open() }, 2500)
     }
-    ws.onerror = () => { try { ws.close() } catch {} }
+    ws.onerror = () => { if (this.ws === ws) { try { ws.close() } catch {} } }
   }
 
   private dispatch(m: Record<string, unknown>) {
     switch (m.t) {
       case 'welcome':
         this.token = String(m.token ?? '')
+        this.welcomed = true
+        this.failedAttempts = 0
+        this.unreachableNotified = false
+        window.clearTimeout(this.connectTimer)
         this.emit({ type: 'welcome', token: this.token, coins: Number(m.coins ?? 0), owned: (m.owned as string[]) ?? [], equipped: (m.equipped as Equipped) ?? { flashlight: '#ffe6b8', outfit: '#5a6a72', badge: '' }, catalog: (m.catalog as CatalogItem[]) ?? [] })
+        this.flushPending()
         break
       case 'rooms': this.emit({ type: 'rooms', rooms: (m.rooms as RoomInfo[]) ?? [] }); break
       case 'joined': this.emit({ type: 'joined', code: String(m.code ?? ''), token: String(m.token ?? ''), resumed: !!m.resumed }); break
@@ -131,21 +179,38 @@ export class NetConnection {
     }
   }
 
+  private flushPending() {
+    const q = this.pending.splice(0)
+    for (const obj of q) this.sendRaw(obj)
+  }
+
+  /**
+   * 연결(welcome) 전이면 요청을 버리지 않고 큐에 쌓았다가 연결 즉시 전송한다.
+   * 방 생성 버튼을 빨리 눌러도 사라지지 않게 하기 위함이다.
+   */
+  private sendQueued(obj: unknown) {
+    if (this.welcomed && this.ws?.readyState === WebSocket.OPEN) { this.sendRaw(obj); return }
+    this.pending.push(obj)
+    if (this.pending.length > 20) this.pending.splice(0, this.pending.length - 20)
+    if (!this.url && !this.closedByUser) void this.connect(this.name)
+    else if (!this.closedByUser && this.status !== 'connecting' && this.status !== 'connected') this.open()
+  }
+
   private sendRaw(obj: unknown) { if (this.ws?.readyState === WebSocket.OPEN) { try { this.ws.send(JSON.stringify(obj)) } catch {} } }
 
-  listRooms() { this.sendRaw({ t: 'list_rooms' }) }
-  createRoom(name: string, isPrivate: boolean, password = '') { this.sendRaw({ t: 'create_room', name, private: isPrivate, password }) }
-  joinRoom(code: string, password = '') { this.sendRaw({ t: 'join_room', code: code.toUpperCase(), password }) }
-  leaveRoom() { this.sendRaw({ t: 'leave_room' }) }
-  setSeeker(memberToken: string) { this.sendRaw({ t: 'set_seeker', memberToken }) }
-  startRound() { this.sendRaw({ t: 'start_round' }) }
-  endRound() { this.sendRaw({ t: 'end_round' }) }
-  chat(text: string) { this.sendRaw({ t: 'chat', text }) }
+  listRooms() { this.sendQueued({ t: 'list_rooms' }) }
+  createRoom(name: string, isPrivate: boolean, password = '') { this.sendQueued({ t: 'create_room', name, private: isPrivate, password }) }
+  joinRoom(code: string, password = '') { this.sendQueued({ t: 'join_room', code: code.toUpperCase(), password }) }
+  leaveRoom() { this.pending = this.pending.filter(o => (o as { t?: unknown })?.t !== 'create_room' && (o as { t?: unknown })?.t !== 'join_room'); this.sendQueued({ t: 'leave_room' }) }
+  setSeeker(memberToken: string) { this.sendQueued({ t: 'set_seeker', memberToken }) }
+  startRound() { this.sendQueued({ t: 'start_round' }) }
+  endRound() { this.sendQueued({ t: 'end_round' }) }
+  chat(text: string) { this.sendQueued({ t: 'chat', text }) }
   /** 술래가 잡기를 주장 — 서버가 마지막 포즈 거리(2.6m 이내)로 검증한다. */
-  catchVictim(victimToken: string) { this.sendRaw({ t: 'catch', victimToken }) }
-  signal(to: string, kind: string, data: unknown) { this.sendRaw({ t: 'signal', to, kind, data }) }
-  buy(itemId: string) { this.sendRaw({ t: 'shop_buy', itemId }) }
-  equip(itemId: string) { this.sendRaw({ t: 'shop_equip', itemId }) }
+  catchVictim(victimToken: string) { this.sendQueued({ t: 'catch', victimToken }) }
+  signal(to: string, kind: string, data: unknown) { this.sendQueued({ t: 'signal', to, kind, data }) }
+  buy(itemId: string) { this.sendQueued({ t: 'shop_buy', itemId }) }
+  equip(itemId: string) { this.sendQueued({ t: 'shop_equip', itemId }) }
   ping() { this.sendRaw({ t: 'ping', at: Date.now() }) }
 
   /** 내 플레이어 포즈를 즉시(서버 왕복 없이) 전송. 서버는 경계·속도·순번만 검증해 중계한다. */
@@ -158,6 +223,9 @@ export class NetConnection {
   disconnect() {
     this.closedByUser = true
     window.clearTimeout(this.reconnectTimer)
+    window.clearTimeout(this.connectTimer)
+    this.pending = []
+    this.welcomed = false
     try { this.ws?.close() } catch {}
     this.ws = null
     this.setStatus('idle')
