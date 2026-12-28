@@ -125,5 +125,14 @@
   "subtitle.knob": "문 손잡이가 천천히 돌아간다",
   "results.retryQuestion": "다시 하시겠습니까?",
   "results.retryYes": "다시 하기",
-  "results.retryNo": "아니오, 그만한다"
+  "results.retryNo": "아니오, 그만한다",
+  "objective.fence": "울타리를 넘어라 — 그녀가 따라오고 있다!",
+  "objective.melt": "울타리 너머 — 그녀는 녹아내리고 있다",
+  "objective.mirror": "사이드미러를 보라…",
+  "interact.fence": "울타리 넘기",
+  "banner.finalChase": "그녀가 커졌다…! 도망쳐!",
+  "banner.melt": "그녀가 녹아내린다…",
+  "subtitle.finalChase": "뒤에서 무언가 커다랗게 다가온다…",
+  "subtitle.melt": "울타리 앞에서 그녀가 녹아내린다…",
+  "subtitle.mirror": "사이드미러 속 병원이… 꿈틀거린다"
 }

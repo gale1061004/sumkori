@@ -13,6 +13,8 @@ export type EnemyEvents = {
   onKnob(progress: number): void
   /** She lingered at the door and is leaving without you. */
   onDoorLeave(): void
+  /** Final escape chase: she grows, quickens and never gives up. */
+  onFinalChase(): void
 }
 
 const PATROL_POINTS = [
@@ -127,6 +129,11 @@ export class Enemy {
   readonly hideMemory = new Map<string, number>()
   readonly escapeMemory: THREE.Vector3[] = []
   difficultyHard = false
+  /** Final chase: grown huge, faster, relentless (set by the game on elevator escape). */
+  finalChase = false
+  /** Seconds she spends swelling/roaring at the annex door before she charges. */
+  private finalWarmup = 0
+  private growScale = 1
   private walkPhase = 0
   private readonly bodyParts = new THREE.Group()
   private headMesh!: THREE.Mesh
@@ -198,6 +205,31 @@ export class Enemy {
   }
 
   /**
+   * The elevator doors opened — and she was standing right there, huge now.
+   * She grows to more than double size, her stride quickens, and she will
+   * not lose you again: no give-up timer, no patrol. Only the fence stops her.
+   */
+  beginFinalChase(events: EnemyEvents): void {
+    if (this.state === 'caught' || this.finalChase) return
+    this.finalChase = true
+    this.finalWarmup = 1.6
+    this.state = 'chase'
+    this.loseTimer = 0
+    this.atDoorNow = false
+    this.doorHideId = null
+    this.group.visible = true
+    events.onFinalChase()
+  }
+
+  /** Stop her at the fence: she melts where she stands (ending beat). */
+  stopAndMelt(): void {
+    this.state = 'caught'
+    this.speedNow = 0
+    this.path = []
+    this.pathIdx = 0
+  }
+
+  /**
    * Send her to stand outside the hiding place the player just entered.
    * She lingers, turns the knob slowly, and only catches the player if they
    * keep breathing (not holding breath) while she works the handle.
@@ -252,7 +284,7 @@ export class Enemy {
     }
     if (this.state === 'chase') {
       this.lastKnown.copy(playerPos)
-      if (!canSee) {
+      if (!canSee && !this.finalChase) {
         this.loseTimer += dt
         if (this.loseTimer > (this.difficultyHard ? 4.5 : 3.2)) {
           // lost sight: check where the player likes to hide
@@ -336,7 +368,11 @@ export class Enemy {
 
     // --- movement ---
     const speedBase = this.difficultyHard ? 1 : 0
-    const speed = this.state === 'chase' ? 5.4 + speedBase * 0.5 : this.state === 'search' || this.state === 'checkHide' ? 3.1 : 1.85
+    // Final chase: she is quicker than a fresh sprinter — only stamina
+    // management, corners and the fence line can save you.
+    const speed = this.finalChase && this.state === 'chase'
+      ? 7.1 + speedBase * 0.4
+      : this.state === 'chase' ? 5.4 + speedBase * 0.5 : this.state === 'search' || this.state === 'checkHide' ? 3.1 : 1.85
     this.repathTimer -= dt
     const goal = this.state === 'chase' ? playerPos : this.target
     if (goal && this.repathTimer <= 0 && (this.state === 'chase' || this.state === 'search' || this.state === 'checkHide')) {
@@ -344,7 +380,31 @@ export class Enemy {
       this.pathIdx = 0
       this.repathTimer = this.state === 'chase' ? 0.35 : 1.2
     }
-    this.moveAlong(dt, speed, events)
+    if (this.finalChase && this.finalWarmup > 0) {
+      // Emergence beat: she swells and screams at the annex door — the player
+      // gets one breath of head start before the charge.
+      this.finalWarmup -= dt
+      this.speedNow = 0
+    } else if (this.finalChase && this.state === 'chase') {
+      // The yard is outside the hospital path grid — steer straight at the
+      // player (open ground, no walls between the annex door and the fence).
+      const dx = playerPos.x - this.position.x, dz = playerPos.z - this.position.z
+      const d = Math.hypot(dx, dz)
+      if (d > 0.05) {
+        const stepLen = Math.min(d, speed * dt)
+        this.position.x += (dx / d) * stepLen
+        this.position.z += (dz / d) * stepLen
+        this.speedNow = speed
+        this.walkPhase += dt * speed * 2.2
+        const targetYaw = Math.atan2(-dx, -dz)
+        let delta = (targetYaw - this.group.rotation.y) % (Math.PI * 2)
+        if (delta > Math.PI) delta -= Math.PI * 2
+        if (delta < -Math.PI) delta += Math.PI * 2
+        this.group.rotation.y += delta * Math.min(1, dt * 6)
+      } else this.speedNow = 0
+    } else {
+      this.moveAlong(dt, speed, events)
+    }
 
     // patrol advance
     if (this.state === 'patrol' && (!this.target || this.position.distanceTo(this.target) < 0.8)) {
@@ -416,15 +476,21 @@ export class Enemy {
   /** Render-side animation: sway, head tilt, arm reach in chase. */
   animate(frameSeconds: number, playerPos?: THREE.Vector3): void {
     this.group.position.copy(this.position)
+    // Growth during the final chase: she swells to well over twice her size,
+    // head tilting further, arms dragging lower — wrong in every proportion.
+    const targetScale = this.finalChase ? 2.3 : 1
+    this.growScale += (targetScale - this.growScale) * Math.min(1, frameSeconds * 0.9)
+    this.bodyParts.scale.setScalar(this.growScale)
     const moving = this.speedNow > 0.2
     const sway = moving ? Math.sin(this.walkPhase) * 0.045 : Math.sin(this.t * 0.7) * 0.02
     this.bodyParts.rotation.z = sway
     this.bodyParts.position.y = moving ? Math.abs(Math.sin(this.walkPhase)) * 0.05 : Math.sin(this.t * 0.9) * 0.015
     // head tilts unnaturally
-    this.headMesh.rotation.z = Math.sin(this.t * 0.45) * 0.22 + (this.state === 'chase' ? 0.35 : 0)
+    const rage = this.finalChase ? 0.55 : 0
+    this.headMesh.rotation.z = Math.sin(this.t * 0.45) * 0.22 + (this.state === 'chase' ? 0.35 : 0) + rage
     this.headMesh.rotation.x = this.state === 'chase' ? 0.25 : Math.sin(this.t * 0.3) * 0.08
     this.hair.rotation.z = this.headMesh.rotation.z * 0.8
-    const reach = this.state === 'chase' ? -1.15 : moving ? -0.25 + Math.sin(this.walkPhase) * 0.18 : -0.1 + Math.sin(this.t * 0.8) * 0.06
+    const reach = this.finalChase ? -1.5 : this.state === 'chase' ? -1.15 : moving ? -0.25 + Math.sin(this.walkPhase) * 0.18 : -0.1 + Math.sin(this.t * 0.8) * 0.06
     this.armL.rotation.x += (reach - this.armL.rotation.x) * Math.min(1, frameSeconds * 5)
     this.armR.rotation.x += ((reach * 0.9) - this.armR.rotation.x) * Math.min(1, frameSeconds * 5)
     // At the door she raises one hand to the knob.
@@ -436,7 +502,7 @@ export class Enemy {
     // Her face and dress resolve only when she is close or chasing.
     if (playerPos) {
       const d = Math.hypot(playerPos.x - this.position.x, playerPos.z - this.position.z)
-      const resolve = this.state === 'chase' || this.state === 'atDoor' || this.state === 'caught'
+      const resolve = this.state === 'chase' || this.state === 'atDoor' || this.state === 'caught' || this.finalChase
         ? 1
         : THREE.MathUtils.clamp((10 - d) / 6, 0.12, 1)
       for (const m of this.silhouetteMats) m.opacity = resolve

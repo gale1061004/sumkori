@@ -125,5 +125,14 @@
   "subtitle.knob": "The door knob slowly turns",
   "results.retryQuestion": "Play again?",
   "results.retryYes": "Yes, try again",
-  "results.retryNo": "No, stop here"
+  "results.retryNo": "No, stop here",
+  "objective.fence": "Get over the fence — she's right behind you!",
+  "objective.melt": "Past the fence — she is melting away",
+  "objective.mirror": "Look at the side mirror…",
+  "interact.fence": "Climb the fence",
+  "banner.finalChase": "She GREW…! RUN!",
+  "banner.melt": "She is melting…",
+  "subtitle.finalChase": "Something enormous is coming from behind…",
+  "subtitle.melt": "At the fence, she melts away…",
+  "subtitle.mirror": "In the side mirror, the hospital… is moving"
 }

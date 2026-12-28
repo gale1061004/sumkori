@@ -46,6 +46,9 @@ export type GameHooks = {
 
 type Phase = 'intro' | 'keycard' | 'power' | 'diary' | 'orkey' | 'escape'
 
+/** Ending beats after the elevator (mode stays 'playing' so the loop keeps stepping). */
+type EndingStage = 'none' | 'finalChase' | 'melt' | 'mirror'
+
 const BATTERY_SPOTS: [number, number][] = [
   [-16, -12.5], [-3, -12.5], [3, -12.5], [16, -12], [-6, 4], [6, 4], [-13, 12], [0, 12.5], [15, 10], [-11, -7], [8, -11], [-7, 7],
 ]
@@ -98,6 +101,12 @@ export class Game {
   private pickupMeshes = new Map<string, THREE.Object3D>()
   private batteries: { pos: THREE.Vector3; mesh: THREE.Object3D; taken: boolean }[] = []
   private threatLevel = 0
+  // ── ending state ──────────────────────────────────────────────────────────
+  private ending: EndingStage = 'none'
+  private meltTimer = 0
+  private mirrorTimer = 0
+  private fenceClimbDone = false
+  private endingDone = false
 
   constructor(
     private readonly renderer: Renderer,
@@ -193,10 +202,19 @@ export class Game {
     this.chaseActive = false; this.threatLevel = 0
     this.fluoroTimer = 4; this.dripTimer = 9
     this.silenceTimer = 26; this.shadowTimer = 18; this.scareTimer = 14; this.sparkTimer = 7; this.safeWarned = false
+    this.ending = 'none'; this.meltTimer = 0; this.mirrorTimer = 0; this.fenceClimbDone = false; this.endingDone = false
+    this.audio.setFinalChase(false)
+    this.world.setYardVisible(false)
     this.world.safeRoomLevel = 1
     this.world.hideShadowNow()
     this.world.resetKnobs()
     this.enemy.atDoorNow = false
+    this.enemy.finalChase = false
+    this.enemy.group.scale.set(1, 1, 1)
+    this.enemy.group.position.y = 0
+    // the ending lifted the fog for the dawn yard — restore the hospital gloom
+    this.world.scene.fog = new THREE.FogExp2(0x050506, 0.05)
+    this.world.scene.background = new THREE.Color(0x030304)
     this.picked.clear()
     for (const b of this.batteries) { b.taken = false; b.mesh.visible = true }
     for (const [, m] of this.pickupMeshes) m.visible = true
@@ -254,6 +272,14 @@ export class Game {
     }
   }
 
+  /** Objective text for the ending beats (shown through the same HUD slot). */
+  private endingObjective(): { key: string; vars: Record<string, string | number> } | null {
+    if (this.ending === 'finalChase') return { key: 'objective.fence', vars: {} }
+    if (this.ending === 'melt') return { key: 'objective.melt', vars: {} }
+    if (this.ending === 'mirror') return { key: 'objective.mirror', vars: {} }
+    return null
+  }
+
   private nearestInteract(): Interactable | null {
     const pos = this.player.position
     let best: Interactable | null = null; let bestD = Infinity
@@ -281,6 +307,13 @@ export class Game {
       if (!b.taken && Math.hypot(pos.x - b.pos.x, pos.z - b.pos.z) < 1.6) return b
     }
     return null
+  }
+
+  /** Near the climbable fence gap during the final chase? */
+  private nearFence(): boolean {
+    if (this.ending !== 'finalChase' || this.fenceClimbDone) return false
+    const p = this.player.position
+    return p.x > this.world.fenceGap.minX - 0.6 && p.x < this.world.fenceGap.maxX + 0.6 && Math.abs(p.z - this.world.fenceZ) < 2.2
   }
 
   private showStory(titleKey: string, bodyKey: string, after?: () => void): void {
@@ -329,6 +362,18 @@ export class Game {
       bat.taken = true; bat.mesh.visible = false
       this.battery = Math.min(100, this.battery + 55)
       this.audio.play('battery')
+      return
+    }
+    // fence climb during the final chase — she cannot follow past the line
+    if (this.nearFence()) {
+      this.fenceClimbDone = true
+      this.audio.play('fenceClimb')
+      this.world.openFenceGap()
+      const p = this.player.position
+      this.player.teleport(new THREE.Vector3(p.x, 1.1, this.world.fenceZ + 1.6))
+      this.player.velocity.set(0, 0, 0)
+      this.cam.addShake(0.35)
+      this.beginMelt()
       return
     }
     const hide = this.nearestHide()
@@ -385,13 +430,147 @@ export class Game {
         break
       case 'elevator':
         if (!this.hasOrKey) { this.audio.play('locked'); this.picked.delete(it.id); return }
-        this.audio.play('elevator')
-        this.run = markWon(this.run)
-        this.mode = 'ended'
-        this.audio.play('win')
-        this.audio.setDrone(0.1)
-        this.hooks.end(this.run)
+        // NOT won yet. The elevator opens onto the yard — and she is already
+        // there, grown huge. The final chase decides everything.
+        this.beginEscapeSequence()
         break
+    }
+  }
+
+  /**
+   * Elevator ride → yard arrival → final chase. The player spawns in the
+   * hospital yard facing the fence; she bursts out behind them, enormous.
+   */
+  private beginEscapeSequence(): void {
+    this.audio.play('elevator')
+    this.audio.silence(1.4)
+    this.world.setYardVisible(true)
+    // dawn breaks over the yard: lift the fog so the outside reads as outside
+    this.world.scene.fog = new THREE.FogExp2(0x1a2129, 0.028)
+    this.world.scene.background = new THREE.Color(0x1a2129)
+    // arrive in the yard, facing the fence (south, +z)
+    this.player.teleport(this.world.yardSpawn.clone())
+    this.player.velocity.set(0, 0, 0)
+    this.cam.reset(this.world.yardSpawn.clone(), Math.PI)
+    this.cam.yaw = Math.PI; this.cam.pitch = 0
+    this.phase = 'escape'
+    this.ending = 'finalChase'
+    this.stamina = 100; this.sprintExhausted = false
+    this.battery = Math.max(this.battery, 45)
+    // she comes out of the annex door behind the player — huge, furious, fast
+    this.enemy.position.set(13, 0, 17.5)
+    this.enemy.group.visible = true
+    this.enemy.beginFinalChase({
+      onCaught: () => this.onCaught(),
+      onChaseStart: () => undefined,
+      onChaseEnd: () => undefined,
+      onLearned: () => undefined,
+      onStep: (vol) => { if (vol > 0.08) this.audio.play('enemyStep') },
+      onWhisper: () => this.audio.play('whisper'),
+      onKnob: () => undefined,
+      onDoorLeave: () => undefined,
+      onFinalChase: () => {
+        this.audio.play('shriek')
+        this.audio.play('stinger')
+        this.audio.setFinalChase(true)
+        this.hooks.banner('banner.finalChase')
+        this.hooks.subtitle('subtitle.finalChase')
+        this.cam.addShake(0.8)
+        this.chaseActive = true
+      },
+    })
+    this.audio.setScore(1, true)
+    this.hooks.hint('run')
+  }
+
+  /** She reaches the fence line and cannot cross into the dawn: she melts. */
+  private beginMelt(): void {
+    this.ending = 'melt'
+    this.meltTimer = 0
+    this.enemy.stopAndMelt()
+    this.enemy.position.set(this.world.meltSpot.x, 0, this.world.meltSpot.z)
+    // she is behind the player — turn them around so the melt is witnessed
+    // step the player a little further past the fence first, so the grown
+    // silhouette fits the frame instead of filling it
+    const p0 = this.player.position
+    if (p0.z < this.world.fenceZ + 3.4) {
+      this.player.teleport(new THREE.Vector3(p0.x, 1.1, this.world.fenceZ + 3.4))
+    }
+    const p = this.player.position
+    this.cam.yaw = Math.atan2(-(this.world.meltSpot.x - p.x), -(this.world.meltSpot.z - p.z))
+    this.cam.pitch = 0.18
+    this.audio.setFinalChase(false)
+    this.audio.play('melt')
+    this.audio.play('shriek')
+    this.hooks.subtitle('subtitle.melt')
+    this.hooks.banner('banner.melt')
+    this.cam.addShake(0.5)
+  }
+
+  /** Final beat: the van's side mirror shows the hospital, alive. */
+  private beginMirror(): void {
+    this.ending = 'mirror'
+    this.mirrorTimer = 0
+    // step right up to the glass so the living mirror fills the frame
+    const mp = this.world.mirrorPos
+    const cur = this.player.position
+    let dx = cur.x - mp.x, dz = cur.z - mp.z
+    const len = Math.hypot(dx, dz) || 1
+    dx /= len; dz /= len
+    this.player.teleport(new THREE.Vector3(mp.x + dx * 1.9, 1.1, mp.z + dz * 1.9))
+    this.player.velocity.set(0, 0, 0)
+    const p = this.player.position
+    this.cam.yaw = Math.atan2(-(mp.x - p.x), -(mp.z - p.z))
+    this.cam.pitch = 0.04
+    this.world.aimMirrorAt(p)
+    this.audio.stopMusic()
+    this.hooks.subtitle('subtitle.mirror')
+  }
+
+  /** The run is truly won only after the mirror beat. */
+  private finishEscape(): void {
+    if (this.endingDone) return
+    this.endingDone = true
+    this.ending = 'none'
+    this.run = markWon(this.run)
+    this.mode = 'ended'
+    this.audio.play('win')
+    this.audio.setDrone(0.1)
+    this.hooks.end(this.run)
+  }
+
+  /** Per-step ending logic: fence climb → melt → mirror → results. */
+  private stepEnding(dt: number): void {
+    const p = this.player.position
+    if (this.ending === 'finalChase') {
+      const inGapX = p.x > this.world.fenceGap.minX - 0.4 && p.x < this.world.fenceGap.maxX + 0.4
+      if (inGapX && p.z > this.world.fenceZ) {
+        this.fenceClimbDone = true
+        this.beginMelt()
+      }
+      return
+    }
+    if (this.ending === 'melt') {
+      this.meltTimer += dt
+      const t = Math.min(1, this.meltTimer / 3.4)
+      this.world.setMeltProgress(t)
+      // tilt up as she towers, then down to the spreading puddle as she slumps
+      const targetPitch = 0.22 - t * 0.3
+      this.cam.pitch += (targetPitch - this.cam.pitch) * Math.min(1, dt * 1.6)
+      if (this.meltTimer > 3.4) this.beginMirror()
+      return
+    }
+    if (this.ending === 'mirror') {
+      this.mirrorTimer += dt
+      const mp = this.world.mirrorPos
+      const yawToMirror = Math.atan2(-(mp.x - p.x), -(mp.z - p.z))
+      let d = (yawToMirror - this.cam.yaw) % (Math.PI * 2)
+      if (d > Math.PI) d -= Math.PI * 2
+      if (d < -Math.PI) d += Math.PI * 2
+      this.cam.yaw += d * Math.min(1, dt * 0.7)
+      this.cam.pitch += (0.05 - this.cam.pitch) * Math.min(1, dt * 0.7)
+      this.world.aimMirrorAt(p)
+      if (this.mirrorTimer > 6.5) this.finishEscape()
     }
   }
 
@@ -542,8 +721,15 @@ export class Game {
         if (this.hiddenId) this.world.resetKnobs()
         this.hooks.subtitle('subtitle.doorLeave')
       },
+      onFinalChase: () => undefined,
     })
     if (this.mode === 'ended') return
+
+    // ending beats (fence → melt → mirror → results) run inside 'playing'
+    if (this.ending !== 'none') {
+      this.stepEnding(dt)
+      if ((this.mode as Mode) === 'ended') return
+    }
 
     // The held breath: everything cuts to silence.
     this.silenceTimer -= dt
@@ -647,10 +833,11 @@ export class Game {
   }
 
   private pushHud(): void {
-    const obj = this.currentObjective()
+    const obj = this.endingObjective() ?? this.currentObjective()
     let interactLabel: string | null = null
     if (this.hidden) interactLabel = 'interact.exit'
     else if (this.nearestBattery()) interactLabel = 'interact.battery'
+    else if (this.nearFence()) interactLabel = 'interact.fence'
     else {
       const it = this.nearestInteract()
       if (it) interactLabel = it.labelKey
@@ -729,13 +916,22 @@ export class Game {
     for (const b of this.batteries) if (!b.taken) b.mesh.rotation.y += frameSeconds * 1.2
 
     this.enemy.animate(frameSeconds, this.mode === 'playing' ? this.player.position : undefined)
+    // melt: she slumps into the puddle while the world tracks the progress
+    if (this.ending === 'melt') {
+      const t = Math.min(1, this.meltTimer / 3.4)
+      this.enemy.group.scale.y = 1 - t * 0.72
+      this.enemy.group.position.y = -t * 0.4
+    } else if (this.ending === 'mirror') {
+      this.enemy.group.visible = false
+      this.world.paintMirror(this.time, 1)
+    }
     this.world.tickShadow(frameSeconds)
     this.world.update(frameSeconds)
     this.renderer.render(this.world.scene, this.cam.camera)
   }
 
   compass(): Compass | null {
-    const obj = this.currentObjective()
+    const obj = this.endingObjective() ?? this.currentObjective()
     const targetPos = this.objectivePos(obj.key)
     if (!targetPos) return null
     const pos = this.player.position
@@ -754,6 +950,9 @@ export class Game {
       case 'objective.diary1': return byKind('diary1') ?? byKind('diary2') ?? byKind('diary3')
       case 'objective.key': return byKind('orkey')
       case 'objective.escape': return this.world.interactables.find(i => i.kind === 'elevator')?.pos ?? null
+      case 'objective.fence': return new THREE.Vector3(13, 1.2, this.world.fenceZ)
+      case 'objective.melt': return this.world.meltSpot.clone()
+      case 'objective.mirror': return this.world.mirrorPos.clone()
       default: return null
     }
   }

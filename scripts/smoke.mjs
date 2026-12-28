@@ -235,11 +235,48 @@ try {
   // Elevator escape -> won results.
   await teleport(page, 15.5, 0, true)
   await pressInteract(page)
-  await page.waitForSelector('[data-screen="results"].is-active', { timeout: 15_000 })
+  // The elevator is NOT the win: it opens onto the yard and the final chase.
+  await page.waitForFunction(() => window.__game.game['ending'] === 'finalChase' && window.__game.game['enemy'].finalChase, null, { timeout: 10_000 })
+  s = await gameState(page)
+  if (s.mode !== 'playing' || s.runPhase !== 'playing') throw new Error(`elevator should start the final chase, not end the run (mode=${s.mode}, run=${s.runPhase})`)
+  if (!(s.pos.z > 15)) throw new Error(`player should arrive in the yard (pos=${JSON.stringify(s.pos)})`)
+  console.log(`smoke: final chase began — enemy=${s.enemyState} pos=${JSON.stringify(s.pos)}`)
+  await page.screenshot({ path: `${out}/11-final-chase.png` })
+
+  // Run past her to the fence and climb it (E at the gap) -> melt -> mirror -> won.
+  await page.evaluate(() => {
+    const g = window.__game.game
+    const p = g['player'].position.clone()
+    p.set(13, 1.1, 25.6)
+    g['player'].teleport(p)
+    g['enemy'].position.set(13, 0, 19)
+    g['enemy']['finalWarmup'] = 10
+  })
+  await page.waitForTimeout(120)
+  await pressInteract(page)
+  await page.waitForFunction(() => window.__game.game['ending'] === 'melt', null, { timeout: 10_000 })
+  s = await gameState(page)
+  if (!(s.pos.z > 27)) throw new Error(`player should be past the fence (pos=${JSON.stringify(s.pos)})`)
+  console.log(`smoke: fence climbed, melt began — pos=${JSON.stringify(s.pos)}`)
+  await page.waitForTimeout(1000)
+  await page.screenshot({ path: `${out}/11b-melt.png` })
+  await page.waitForFunction(() => window.__game.game['ending'] === 'mirror', null, { timeout: 15_000 })
+  // the camera swings toward the van's side mirror over ~2s — wait for it to settle
+  await page.waitForFunction(() => {
+    const g = window.__game.game
+    const p = g['player'].position, mp = g['world'].mirrorPos
+    let d = (Math.atan2(-(mp.x - p.x), -(mp.z - p.z)) - g['cam'].yaw) % (Math.PI * 2)
+    if (d > Math.PI) d -= Math.PI * 2
+    if (d < -Math.PI) d += Math.PI * 2
+    return Math.abs(d) < 0.15
+  }, null, { timeout: 10_000 })
+  await page.waitForTimeout(1200)
+  await page.screenshot({ path: `${out}/11c-mirror.png` })
+  await page.waitForSelector('[data-screen="results"].is-active', { timeout: 20_000 })
   await page.waitForTimeout(1200)
   await page.screenshot({ path: `${out}/11-results-won.png` })
   s = await gameState(page)
-  if (s.runPhase !== 'won') throw new Error(`expected won run, got ${s.runPhase} (mode=${s.mode})`)
+  if (s.runPhase !== 'won') throw new Error(`expected won run after the mirror beat, got ${s.runPhase} (mode=${s.mode})`)
   console.log(`smoke: escaped — won, score=${await page.locator('.r-total').innerText()}`)
   await ctx.close()
 

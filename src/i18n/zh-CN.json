@@ -146,5 +146,14 @@
   "subtitle.knob": "The door knob slowly turns",
   "results.retryQuestion": "再来一次？",
   "results.retryYes": "再来一局",
-  "results.retryNo": "不，停在这里"
+  "results.retryNo": "不，停在这里",
+  "objective.fence": "越过栅栏——她就在身后！",
+  "objective.melt": "栅栏之外——她正在融化",
+  "objective.mirror": "看后视镜…",
+  "interact.fence": "翻越栅栏",
+  "banner.finalChase": "她变大了…！快跑！",
+  "banner.melt": "她在融化…",
+  "subtitle.finalChase": "身后有庞然大物逼近…",
+  "subtitle.melt": "在栅栏前，她融化了…",
+  "subtitle.mirror": "后视镜里的医院…在蠕动"
 }

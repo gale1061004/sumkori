@@ -20,6 +20,31 @@ export class World {
   readonly interactables: Interactable[] = []
   readonly flickerLights: THREE.PointLight[] = []
   sun = new THREE.DirectionalLight(0x223344, 0.2)
+  /** ── Ending stage: the hospital yard outside the south wall ─────────── */
+  /** Where the elevator "arrives": a side yard behind the south wall. */
+  readonly yardSpawn = new THREE.Vector3(13, 1.1, 20)
+  /** The fence line (z). Crossing it = escape; she cannot follow. */
+  readonly fenceZ = 27
+  readonly fenceGap = { minX: 10.2, maxX: 15.8 }
+  /** Where she stops and melts when the player crosses the fence. */
+  readonly meltSpot = new THREE.Vector3(13, 0, 26.1)
+  /** Van parked just outside the fence, off to the side of the gap so the
+   *  climb landing stays clear — the side-mirror ending. */
+  readonly carPos = new THREE.Vector3(17.5, 0, 30)
+  readonly mirrorPos = new THREE.Vector3(15.9, 1.5, 31.7)
+  /** Black puddle she melts into (grows during the ending). */
+  readonly meltPuddle: THREE.Mesh
+  /** The old van by the fence (side mirror is part of it). */
+  readonly escapeVan = new THREE.Group()
+  /** Side-mirror group — its glass is re-aimed at the player during the ending. */
+  private mirrorGroupRef: THREE.Group | null = null
+  private mirrorCanvas!: HTMLCanvasElement
+  private mirrorTex!: THREE.CanvasTexture
+  /** Fence collider the player can climb over (removed at the climb). */
+  private fenceCollider: ReturnType<Physics['addStaticBox']> | null = null
+  /** Yard ground + fence meshes (hidden until the ending). */
+  private readonly yardGroup = new THREE.Group()
+  private fenceGroup = new THREE.Group()
   /** The nurses' station light: steady and warm at first, so it reads as "safe".
    *  The game lowers safeRoomLevel as diaries are found; at 0 it dies for good. */
   safeRoomLevel = 1
@@ -38,6 +63,30 @@ export class World {
     this.scene.add(new THREE.AmbientLight(0x33404a, 0.38))
     this.scene.add(new THREE.HemisphereLight(0x2a3644, 0x0a0806, 0.35))
     this.build()
+    this.buildYard()
+    // melt puddle: irregular dark pool that grows as she comes apart
+    const puddleTex = canvasTexture((g, w, h) => {
+      g.clearRect(0, 0, w, h)
+      const cx = w / 2, cy = h / 2
+      const grad = g.createRadialGradient(cx, cy, 4, cx, cy, w * 0.46)
+      grad.addColorStop(0, 'rgba(8,6,10,0.98)'); grad.addColorStop(0.65, 'rgba(10,8,12,0.9)'); grad.addColorStop(1, 'rgba(12,10,14,0.55)')
+      g.fillStyle = grad; g.beginPath(); g.ellipse(cx, cy, w * 0.44, h * 0.36, 0.4, 0, Math.PI * 2); g.fill()
+      for (let i = 0; i < 14; i++) {
+        const a = Math.random() * Math.PI * 2, r = w * (0.3 + Math.random() * 0.16)
+        g.fillStyle = `rgba(8,6,10,${0.4 + Math.random() * 0.4})`
+        g.beginPath(); g.ellipse(cx + Math.cos(a) * r, cy + Math.sin(a) * r * 0.8, 6 + Math.random() * 22, 4 + Math.random() * 12, a, 0, Math.PI * 2); g.fill()
+      }
+    }, 256, 256)
+    this.meltPuddle = new THREE.Mesh(
+      new THREE.CircleGeometry(1, 28),
+      new THREE.MeshStandardMaterial({ map: puddleTex, transparent: true, depthWrite: false, roughness: 0.25, metalness: 0.05, polygonOffset: true, polygonOffsetFactor: -2 }),
+    )
+    this.meltPuddle.rotation.x = -Math.PI / 2
+    this.meltPuddle.position.set(this.meltSpot.x, 0.02, this.meltSpot.z)
+    this.meltPuddle.scale.setScalar(0.001)
+    this.meltPuddle.visible = false
+    this.meltPuddle.renderOrder = 3
+    this.scene.add(this.meltPuddle)
     // nurses' station safe light above the reception desk
     this.safeBulb = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.08, 0.28), new THREE.MeshStandardMaterial({ color: 0xffe2b0, emissive: 0xffc978, emissiveIntensity: 1.6 }))
     this.safeBulb.position.set(-13, 2.95, 10)
@@ -359,4 +408,291 @@ export class World {
   }
   resetKnobs(): void { for(const knobs of this.hideKnobs.values()) for(const k of knobs) k.rotation.z=0 }
   get shadowMapSize(): number { return 1024 }
+
+  // ─── ending stage: yard, fence, van, mirror ─────────────────────────────
+
+  /** Build the outside yard (hidden until the elevator ending begins). */
+  private buildYard(): void {
+    // cracked asphalt yard ground south of the hospital (z 14.2 .. 34)
+    const groundTex = canvasTexture((g, w, h) => {
+      g.fillStyle = '#2c2e2c'; g.fillRect(0, 0, w, h)
+      for (let i = 0; i < 2600; i++) { g.fillStyle = `rgba(${10 + Math.random() * 30},${12 + Math.random() * 30},${10 + Math.random() * 26},${0.25 + Math.random() * 0.4})`; g.fillRect(Math.random() * w, Math.random() * h, 2 + Math.random() * 5, 1 + Math.random() * 3) }
+      g.strokeStyle = 'rgba(12,12,12,0.7)'; g.lineWidth = 1.4
+      for (let i = 0; i < 16; i++) { g.beginPath(); let x = Math.random() * w, y = Math.random() * h; g.moveTo(x, y); for (let k = 0; k < 6; k++) { x += (Math.random() - 0.5) * 70; y += (Math.random() - 0.5) * 70; g.lineTo(x, y) } g.stroke() }
+      for (let i = 0; i < 40; i++) { g.fillStyle = `rgba(52,60,44,${0.3 + Math.random() * 0.4})`; g.beginPath(); g.ellipse(Math.random() * w, Math.random() * h, 8 + Math.random() * 22, 4 + Math.random() * 8, Math.random() * 3, 0, Math.PI * 2); g.fill() }
+    })
+    groundTex.repeat.set(4, 3)
+    const ground = new THREE.Mesh(new THREE.BoxGeometry(38, 0.2, 20), new THREE.MeshStandardMaterial({ map: groundTex, bumpMap: groundTex, bumpScale: 0.4, roughness: 0.96 }))
+    ground.position.set(2, -0.11, 24)
+    ground.receiveShadow = true
+    this.yardGroup.add(ground)
+    this.physics.addStaticBox(new THREE.Vector3(2, -0.11, 24), new THREE.Vector3(38, 0.2, 20))
+    // dead dawn light over the yard (directional, cold blue-grey)
+    const dawn = new THREE.DirectionalLight(0x8fa3b8, 0.55)
+    dawn.position.set(-20, 30, 40)
+    this.yardGroup.add(dawn)
+    // south hospital wall face with the elevator annex the player "exits" from
+    const wallMat = new THREE.MeshStandardMaterial({ color: 0x4c554e, roughness: 0.95 })
+    const annex = new THREE.Mesh(new THREE.BoxGeometry(7, 3.4, 2.2), wallMat)
+    annex.position.set(13, 1.7, 15.2); annex.castShadow = true; annex.receiveShadow = true
+    this.yardGroup.add(annex)
+    this.physics.addStaticBox(new THREE.Vector3(13, 1.7, 15.2), new THREE.Vector3(7, 3.4, 2.2))
+    const annexDoor = new THREE.Mesh(new THREE.BoxGeometry(1.4, 2.3, 0.1), new THREE.MeshStandardMaterial({ color: 0x39423e, roughness: 0.6, metalness: 0.4 }))
+    annexDoor.position.set(13, 1.15, 16.35)
+    this.yardGroup.add(annexDoor)
+    // chain-link fence along z = fenceZ with a climbable gap (x 10.2..15.8)
+    const linkTex = canvasTexture((g, w, h) => {
+      g.clearRect(0, 0, w, h)
+      g.strokeStyle = 'rgba(150,158,152,0.9)'; g.lineWidth = 1.6
+      const s = 16
+      for (let x = -s; x < w + s; x += s) { g.beginPath(); g.moveTo(x, 0); g.lineTo(x + h, h); g.stroke(); g.beginPath(); g.moveTo(x + h, 0); g.lineTo(x, h); g.stroke() }
+    }, 256, 256)
+    linkTex.repeat.set(14, 2)
+    const linkMatFor = (len: number) => {
+      const t = linkTex.clone()
+      t.repeat.set(Math.max(1, len / 0.9), 2.4)
+      t.anisotropy = 8
+      t.needsUpdate = true
+      return new THREE.MeshStandardMaterial({ map: t, color: 0x8f9791, transparent: true, alphaTest: 0.15, side: THREE.DoubleSide, roughness: 0.75, metalness: 0.25 })
+    }
+    const steel = new THREE.MeshStandardMaterial({ color: 0x6a716c, roughness: 0.45, metalness: 0.8 })
+    const mkRun = (x0: number, x1: number) => {
+      const len = x1 - x0, mid = (x0 + x1) / 2
+      const mesh = new THREE.Mesh(new THREE.PlaneGeometry(len, 2.2), linkMatFor(len))
+      mesh.position.set(mid, 1.35, this.fenceZ)
+      this.fenceGroup.add(mesh)
+      for (let x = x0; x <= x1 + 0.01; x += 2.4) {
+        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 2.5, 10), steel)
+        post.position.set(Math.min(x, x1), 1.25, this.fenceZ); post.castShadow = true
+        this.fenceGroup.add(post)
+      }
+      const rail = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, len, 8), steel)
+      rail.rotation.z = Math.PI / 2; rail.position.set(mid, 2.42, this.fenceZ)
+      this.fenceGroup.add(rail)
+    }
+    mkRun(-12, this.fenceGap.minX)
+    mkRun(this.fenceGap.maxX, 18)
+    // solid colliders for the two fence runs (only the gap section can be climbed)
+    const sideRun = (x0: number, x1: number) => {
+      const len = x1 - x0, mid = (x0 + x1) / 2
+      this.physics.addStaticBox(new THREE.Vector3(mid, 1.1, this.fenceZ), new THREE.Vector3(len, 2.2, 0.15))
+    }
+    sideRun(-12, this.fenceGap.minX)
+    sideRun(this.fenceGap.maxX, 18)
+    // the climbable section itself (drops away when climbed)
+    const gapMesh = new THREE.Mesh(new THREE.PlaneGeometry(this.fenceGap.maxX - this.fenceGap.minX, 2.2), linkMatFor(this.fenceGap.maxX - this.fenceGap.minX))
+    gapMesh.position.set((this.fenceGap.minX + this.fenceGap.maxX) / 2, 1.35, this.fenceZ)
+    gapMesh.name = 'fenceGapMesh'
+    this.fenceGroup.add(gapMesh)
+    this.yardGroup.add(this.fenceGroup)
+    // invisible collider across the gap — removed the moment she starts melting
+    this.fenceCollider = this.physics.addStaticBox(
+      new THREE.Vector3((this.fenceGap.minX + this.fenceGap.maxX) / 2, 1.1, this.fenceZ),
+      new THREE.Vector3(this.fenceGap.maxX - this.fenceGap.minX, 2.2, 0.15),
+    )
+    // the old van parked outside the fence
+    this.buildVan()
+    this.yardGroup.add(this.escapeVan)
+    this.physics.addStaticBox(new THREE.Vector3(this.carPos.x, 0.9, this.carPos.z), new THREE.Vector3(2.1, 1.8, 4.6))
+    this.yardGroup.visible = false
+    this.scene.add(this.yardGroup)
+  }
+
+  private buildVan(): void {
+    const g = this.escapeVan
+    g.position.copy(this.carPos)
+    const paint = new THREE.MeshStandardMaterial({ color: 0x3d4a4c, roughness: 0.42, metalness: 0.55 })
+    const dark = new THREE.MeshStandardMaterial({ color: 0x1c1f20, roughness: 0.8 })
+    const glass = new THREE.MeshStandardMaterial({ color: 0x11181c, roughness: 0.12, metalness: 0.4 })
+    const body = new THREE.Mesh(new THREE.BoxGeometry(2.05, 1.55, 4.6), paint)
+    body.position.y = 1.05; body.castShadow = true; body.receiveShadow = true
+    g.add(body)
+    const cab = new THREE.Mesh(new THREE.BoxGeometry(1.95, 0.75, 1.15), paint)
+    cab.position.set(0, 1.78, 1.45); cab.castShadow = true
+    g.add(cab)
+    const shield = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.62, 0.06), glass)
+    shield.position.set(0, 1.86, 2.04); shield.rotation.x = -0.18
+    g.add(shield)
+    for (const sx of [-1, 1]) {
+      const win = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.55, 1.5), glass)
+      win.position.set(sx * 1.04, 1.62, 0.9)
+      g.add(win)
+      const wheelM = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.36, 0.24, 18), dark)
+      wheelM.rotation.z = Math.PI / 2
+      wheelM.position.set(sx * 0.98, 0.36, 1.5)
+      g.add(wheelM)
+      const wheelR = wheelM.clone(); wheelR.position.z = -1.5
+      g.add(wheelR)
+      const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.15, 0.26, 12), new THREE.MeshStandardMaterial({ color: 0x8a8f8a, metalness: 0.8, roughness: 0.35 }))
+      hub.rotation.z = Math.PI / 2; hub.position.set(sx * 0.98, 0.36, 1.5)
+      g.add(hub)
+    }
+    const bumper = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.22, 0.18), dark)
+    bumper.position.set(0, 0.55, 2.38)
+    g.add(bumper)
+    // ── side mirror (driver side, facing the fence/yard) ──
+    const mirrorGroup = new THREE.Group()
+    mirrorGroup.position.set(-1.28, 1.5, 1.95)
+    this.mirrorGroupRef = mirrorGroup
+    const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.34, 8), dark)
+    arm.rotation.z = Math.PI / 2; arm.position.x = 0.12
+    mirrorGroup.add(arm)
+    // housing lies in the glass plane (thin along local z, wide along x)
+    const housing = new THREE.Mesh(new THREE.BoxGeometry(0.92, 0.64, 0.09), paint)
+    housing.position.set(0.3, 0, 0); housing.castShadow = true
+    mirrorGroup.add(housing)
+    // the living mirror: a canvas texture we repaint every frame of the ending
+    this.mirrorCanvas = document.createElement('canvas')
+    this.mirrorCanvas.width = 256; this.mirrorCanvas.height = 192
+    this.mirrorTex = new THREE.CanvasTexture(this.mirrorCanvas)
+    this.mirrorTex.colorSpace = THREE.SRGBColorSpace
+    const mirrorFace = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.8, 0.54),
+      new THREE.MeshBasicMaterial({ map: this.mirrorTex }),
+    )
+    mirrorFace.position.set(0.3, 0, 0.465)
+    mirrorGroup.add(mirrorFace)
+    g.add(mirrorGroup)
+    g.traverse(o => { if (o instanceof THREE.Mesh) o.receiveShadow = true })
+  }
+
+  /** Show/hide the yard and reset the fence climb. */
+  setYardVisible(visible: boolean): void {
+    this.yardGroup.visible = visible
+    const gapMesh = this.fenceGroup.getObjectByName('fenceGapMesh')
+    if (gapMesh) gapMesh.visible = true
+    // restore the climbable gap collider if a previous run opened it
+    if (visible && !this.fenceCollider) {
+      this.fenceCollider = this.physics.addStaticBox(
+        new THREE.Vector3((this.fenceGap.minX + this.fenceGap.maxX) / 2, 1.1, this.fenceZ),
+        new THREE.Vector3(this.fenceGap.maxX - this.fenceGap.minX, 2.2, 0.15),
+      )
+    }
+    this.meltPuddle.visible = false
+    this.meltPuddle.scale.setScalar(0.001)
+  }
+
+  /** Remove the gap collider + mesh so the player can climb through. */
+  openFenceGap(): void {
+    if (this.fenceCollider) {
+      try { this.physics.world.removeCollider(this.fenceCollider, true) } catch { /* already gone */ }
+      this.fenceCollider = null
+    }
+    const gapMesh = this.fenceGroup.getObjectByName('fenceGapMesh')
+    if (gapMesh) gapMesh.visible = false
+  }
+
+  /** 0..1 melt progress: she slumps, and the black puddle spreads. */
+  setMeltProgress(t: number): void {
+    const p = THREE.MathUtils.clamp(t, 0, 1)
+    this.meltPuddle.visible = p > 0.01
+    this.meltPuddle.scale.setScalar(0.2 + p * 3.4)
+  }
+
+  /**
+   * Aim the living mirror glass at the player so the final beat is actually
+   * readable from wherever they crossed the fence. Called every frame of the
+   * mirror ending.
+   */
+  aimMirrorAt(playerPos: THREE.Vector3): void {
+    const grp = this.mirrorGroupRef
+    if (!grp) return
+    const wp = new THREE.Vector3()
+    grp.getWorldPosition(wp)
+    const dx = playerPos.x - wp.x, dz = playerPos.z - wp.z
+    // the glass plane faces +z locally; rotate so that normal points at the player
+    grp.rotation.y = Math.atan2(dx, dz)
+  }
+
+  /**
+   * Paint the side-mirror view: the hospital behind you, ALIVE.
+   * Windows light up and die one by one, the silhouette breathes/sways,
+   * and at the end a pale face fills the glass. Called every frame of the ending.
+   */
+  paintMirror(now: number, alive: number): void {
+    const c = this.mirrorCanvas
+    if (!c) return
+    const g = c.getContext('2d')!
+    const w = c.width, h = c.height
+    // dusk sky + yard
+    const sky = g.createLinearGradient(0, 0, 0, h)
+    sky.addColorStop(0, '#3a4656'); sky.addColorStop(0.55, '#2c333c'); sky.addColorStop(1, '#1c1f22')
+    g.fillStyle = sky; g.fillRect(0, 0, w, h)
+    g.fillStyle = '#23282c'; g.fillRect(0, h * 0.78, w, h * 0.22)
+    // the hospital block, breathing (scale pulse) and swaying slightly
+    const breathe = 1 + Math.sin(now * 0.9) * 0.012 * (0.3 + alive)
+    const sway = Math.sin(now * 0.55) * 3 * alive
+    const bw = w * 0.62 * breathe, bh = h * 0.52 * breathe
+    const bx = w * 0.19 + sway, by = h * 0.3 - (bh - h * 0.52) * 0.5
+    g.fillStyle = '#14171a'
+    g.fillRect(bx, by, bw, bh)
+    g.fillStyle = '#0e1113'
+    g.fillRect(bx - 6, by - 8, bw * 0.4, 10)
+    // windows: wake in sequence as `alive` grows, some die again
+    const cols = 6, rows = 4
+    for (let r = 0; r < rows; r++) {
+      for (let col = 0; col < cols; col++) {
+        const wx = bx + 10 + col * ((bw - 20) / cols)
+        const wy = by + 12 + r * ((bh - 24) / rows)
+        const seed = Math.sin(r * 37.7 + col * 91.3) * 43758.5
+        const rnd = seed - Math.floor(seed)
+        const on = alive > rnd * 0.85 && Math.sin(now * (1.1 + rnd) + r * 3 + col) > -0.55
+        g.fillStyle = on ? (rnd > 0.7 ? '#c81e2e' : '#d8c890') : '#22262a'
+        g.fillRect(wx, wy, (bw - 20) / cols - 6, (bh - 24) / rows - 6)
+      }
+    }
+    // fence silhouettes in front of the hospital
+    g.strokeStyle = 'rgba(10,10,10,0.85)'; g.lineWidth = 2
+    for (let x = 6; x < w; x += 14) { g.beginPath(); g.moveTo(x, h * 0.62); g.lineTo(x, h * 0.86); g.stroke() }
+    g.beginPath(); g.moveTo(0, h * 0.66); g.lineTo(w, h * 0.66); g.stroke()
+    // at full alive: her face presses into the glass from inside the mirror
+    if (alive > 0.72) {
+      const t = Math.min(1, (alive - 0.72) / 0.28)
+      const fr = (w * 0.16 + t * w * 0.1)
+      const fx = w * 0.5 + Math.sin(now * 0.7) * 4, fy = h * 0.5 + Math.sin(now * 1.3) * 3
+      g.save()
+      g.globalAlpha = t * 0.92
+      // hair first, so the veil pours over the face edges
+      g.fillStyle = '#0a0909'
+      g.beginPath(); g.ellipse(fx, fy - fr * 0.12, fr * 0.86, fr * 1.06, 0, 0, Math.PI * 2); g.fill()
+      // sickly pale skin, narrow and elongated — not a round cartoon face
+      g.fillStyle = '#b5ad9c'
+      g.beginPath(); g.ellipse(fx, fy + fr * 0.06, fr * 0.56, fr * 0.92, 0, 0, Math.PI * 2); g.fill()
+      // hollow black eyes, stretched vertically
+      g.fillStyle = '#0a0a0a'
+      g.beginPath(); g.ellipse(fx - fr * 0.24, fy - fr * 0.14, fr * 0.11, fr * 0.24, 0, 0, Math.PI * 2); g.fill()
+      g.beginPath(); g.ellipse(fx + fr * 0.24, fy - fr * 0.14, fr * 0.11, fr * 0.24, 0, 0, Math.PI * 2); g.fill()
+      // tiny pinprick highlights — she is looking back
+      g.fillStyle = 'rgba(220,225,220,0.75)'
+      g.beginPath(); g.arc(fx - fr * 0.24, fy - fr * 0.2, fr * 0.028, 0, Math.PI * 2); g.fill()
+      g.beginPath(); g.arc(fx + fr * 0.24, fy - fr * 0.2, fr * 0.028, 0, Math.PI * 2); g.fill()
+      // long screaming mouth, drooping open
+      g.fillStyle = 'rgba(20,16,16,0.9)'
+      g.beginPath(); g.ellipse(fx, fy + fr * 0.44, fr * 0.15, fr * 0.34, 0, 0, Math.PI * 2); g.fill()
+      // hair strands pouring down over the cheeks
+      g.strokeStyle = '#060606'; g.lineWidth = fr * 0.14; g.lineCap = 'round'
+      for (const s of [-1, 1]) {
+        g.beginPath()
+        g.moveTo(fx + s * fr * 0.48, fy - fr * 0.5)
+        g.quadraticCurveTo(fx + s * fr * 0.72, fy + fr * 0.1, fx + s * fr * 0.5, fy + fr * 0.62)
+        g.stroke()
+        g.beginPath()
+        g.moveTo(fx + s * fr * 0.3, fy - fr * 0.62)
+        g.quadraticCurveTo(fx + s * fr * 0.4, fy - fr * 0.1, fx + s * fr * 0.34, fy + fr * 0.3)
+        g.stroke()
+      }
+      g.restore()
+    }
+    // glass grime + vignette so it reads as a dirty mirror, not a screen
+    g.fillStyle = 'rgba(180,190,200,0.05)'
+    for (let i = 0; i < 26; i++) {
+      const sx = (Math.sin(i * 127.1) * 43758.5 % 1 + 1) % 1 * w
+      const sy = (Math.sin(i * 311.7) * 12543.2 % 1 + 1) % 1 * h
+      g.fillRect(sx, sy, 2, 2)
+    }
+    const vg = g.createRadialGradient(w / 2, h / 2, h * 0.3, w / 2, h / 2, h * 0.75)
+    vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,0.55)')
+    g.fillStyle = vg; g.fillRect(0, 0, w, h)
+    this.mirrorTex.needsUpdate = true
+  }
 }
