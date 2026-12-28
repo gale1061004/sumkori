@@ -134,5 +134,10 @@
   "banner.melt": "She is melting…",
   "subtitle.finalChase": "Something enormous is coming from behind…",
   "subtitle.melt": "At the fence, she melts away…",
-  "subtitle.mirror": "In the side mirror, the hospital… is moving"
+  "subtitle.mirror": "In the side mirror, the hospital… is moving",
+  "menu.multiplayer": "Multiplayer (play with friends)",
+  "multiplayer.title": "Multiplayer Lobby",
+  "objective.seeker": "Seeker — catch your friends (E)",
+  "objective.runner": "Hide and run — avoid the seeker",
+  "interact.catch": "Catch"
 }

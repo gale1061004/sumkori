@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>숨소리 관리자</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #0a0a0c; color: #e6e0d0; margin: 0; padding: 20px; }
+  h1 { font-size: 20px; letter-spacing: 0.1em; }
+  input, button { padding: 8px 12px; background: #141518; color: #e6e0d0; border: 1px solid #555; border-radius: 4px; }
+  button { cursor: pointer; background: #8a1420; border-color: #c81e2e; }
+  .room { border: 1px solid #444; padding: 12px; margin: 10px 0; background: #101114; }
+  .dim { color: #8a867a; font-size: 13px; }
+  code { color: #e8d27a; }
+</style>
+</head>
+<body>
+<h1>숨소리: 3층 복도 — 관리자</h1>
+<p class="dim">비밀 방 포함 모든 방을 봅니다. 방장은 비밀 방이어도 자기 방에 계속 들어갈 수 있습니다 (관리자 코드로만 조회).</p>
+<div>
+  <input id="code" type="password" placeholder="관리자 코드" autocomplete="off">
+  <button id="load">방 목록 불러오기</button>
+  <span id="status" class="dim"></span>
+</div>
+<div id="rooms"></div>
+<script>
+const $ = s => document.querySelector(s)
+async function load() {
+  const code = $('#code').value.trim()
+  $('#status').textContent = '불러오는 중…'
+  try {
+    const res = await fetch('/api/admin/rooms', { headers: { 'x-admin-code': code } })
+    if (!res.ok) { $('#status').textContent = '관리자 코드가 틀렸습니다.'; return }
+    const data = await res.json()
+    $('#status').textContent = data.rooms.length + '개 방'
+    $('#rooms').innerHTML = ''
+    for (const r of data.rooms) {
+      const div = document.createElement('div')
+      div.className = 'room'
+      const head = document.createElement('div')
+      head.innerHTML = '<b></b> <code></code> <span class="dim"></span>'
+      head.querySelector('b').textContent = r.name
+      head.querySelector('code').textContent = r.code
+      head.querySelector('.dim').textContent = `${r.private ? '비밀 방 · ' : ''}${r.locked ? '비밀번호 있음 · ' : ''}라운드 ${r.round} · ${r.phase}`
+      div.append(head)
+      for (const m of r.members) {
+        const p = document.createElement('p')
+        p.className = 'dim'
+        p.textContent = `- ${m.name} ${m.isHost ? '(방장)' : ''} ${m.isSeeker ? '(술래)' : ''} ${m.connected ? '' : '(끊김)'}`
+        div.append(p)
+      }
+      $('#rooms').append(div)
+    }
+    if (!data.rooms.length) $('#rooms').innerHTML = '<p class="dim">현재 열린 방이 없습니다.</p>'
+  } catch (e) {
+    $('#status').textContent = '서버에 연결할 수 없습니다.'
+  }
+}
+$('#load').addEventListener('click', load)
+</script>
+</body>
+</html>

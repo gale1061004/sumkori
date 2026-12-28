@@ -7,6 +7,8 @@ import { SAVE_KEY, SaveStore, type SaveData } from './engine/save'
 import type { Game } from './game/game'
 import { TouchControls } from './ui/touch'
 import { Ui } from './ui/ui'
+import { NetConnection, type RoomSnapshot } from './net/connection'
+import { MultiplayerUi } from './ui/multiplayer'
 
 async function boot(): Promise<void> {
   const canvas = document.querySelector<HTMLCanvasElement>('#game')!
@@ -18,6 +20,45 @@ async function boot(): Promise<void> {
   const audio = new Audio()
   let game: Game | undefined
   let lockLostAt = 0
+  // ── 멀티플레이 (싱글플레이와 분리: 서버가 방·술래·상점을 소유) ──────────────
+  const net = new NetConnection()
+  let mpRoom: RoomSnapshot | null = null
+  let mpUi: MultiplayerUi | undefined
+  let mpStarted = false
+  net.on(e => {
+    if (e.type === 'room') {
+      mpRoom = e.room
+      if (game) {
+        game.remotes.prune(new Set(e.room.members.filter(m => m.token !== net.token).map(m => m.token)))
+        for (const m of e.room.members) {
+          if (m.token !== net.token) {
+            game.remotes.setOutfit(m.token, m.equipped.outfit)
+            // 아직 포즈를 못 받은 멤버는 그 멤버의 스폰 위치에 자리 잡아 바로 보이게 한다.
+            const idx = e.room.members.findIndex(x => x.token === m.token)
+            const ang = (idx / 8) * Math.PI * 2
+            game.remotes.applyPose(m.token, 0, { x: -13 + Math.sin(ang) * 2.2, y: 1.1, z: 11 + Math.cos(ang) * 2.2, yaw: Math.atan2(-Math.sin(ang), -Math.cos(ang)), hidden: false, speed: 0 }, m.equipped.outfit)
+          }
+        }
+      }
+    } else if (e.type === 'pose') {
+      const outfit = mpRoom?.members.find(m => m.token === e.from)?.equipped.outfit ?? '#5a6a72'
+      game?.remotes.applyPose(e.from, e.seq, e.pose, outfit)
+    } else if (e.type === 'caught') {
+      game?.onNetCaught(e.by, e.victim, net.token ?? '')
+    } else if (e.type === 'round_started') {
+      mpStarted = true
+      if (game) {
+        const idx = mpRoom ? mpRoom.members.findIndex(m => m.token === net.token) : 0
+        game.startMultiplayer(Math.max(0, idx))
+        ui.show('hud')
+        input.lockPointer()
+      }
+    } else if (e.type === 'shop') {
+      if (game) game.flashlightColor = e.equipped.flashlight
+    } else if (e.type === 'welcome') {
+      if (game) game.flashlightColor = e.equipped.flashlight
+    }
+  })
 
   const applySettings = (d: SaveData) => {
     input.sensitivity = d.sensitivity
@@ -54,6 +95,24 @@ async function boot(): Promise<void> {
     play: () => startRun(!save.data.tutorialDone),
     restart: () => startRun(false),
     resume,
+    multiplayer: () => {
+      audio.unlock()
+      if (!mpUi) {
+        const rootEl = document.getElementById('multiplayer-root')
+        if (rootEl) {
+          mpUi = new MultiplayerUi(rootEl, net, {
+            onPose: pose => net.sendPose(pose),
+            onStartRound: () => undefined,
+            onEndRound: () => undefined,
+          })
+          mpUi.bindEvents()
+        }
+      }
+      ui.show('multiplayer')
+      mpUi?.show()
+      if (net.status === 'idle' || net.status === 'disconnected') void net.connect(save.data.playerName)
+      else net.listRooms()
+    },
     quit: () => {
       game?.toTitle()
       ui.show('title')
@@ -104,6 +163,14 @@ async function boot(): Promise<void> {
     hud: hud => ui.updateHud(game!.run, game!.compass(), hud),
     setLang: () => undefined,
     getLang: () => i18n.locale,
+    netPose: pose => { if (mpStarted) net.sendPose(pose) },
+    netCatch: victim => net.catchVictim(victim),
+    netCaught: () => undefined,
+    netSeekerToken: () => mpRoom?.seekerToken ?? null,
+    netMyToken: () => net.token,
+    netRemotePose: (token, seq, pose, outfit) => game?.remotes.applyPose(token, seq, pose, outfit),
+    netMembers: () => undefined,
+    netFlashlight: color => { if (game) game.flashlightColor = color },
   })
   game.setDifficulty(save.data.difficulty === 'hard')
   game.reducedMotion = save.data.reducedMotion

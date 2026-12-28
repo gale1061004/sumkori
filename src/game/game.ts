@@ -8,10 +8,11 @@ import { FollowCamera } from './camera'
 import { tuning } from './tuning'
 import { Enemy, PathGrid } from './enemy'
 import { Player, type PlayerEvent } from './player'
+import { RemotePlayers } from './remotePlayers'
 import { collect, createRun, markCaught, markWon, tick, type RunState } from './rules'
 import { World, type HideSpot, type Interactable } from './world'
 
-export type Mode = 'attract' | 'playing' | 'paused' | 'ended' | 'story'
+export type Mode = 'attract' | 'playing' | 'paused' | 'ended' | 'story' | 'multiplayer'
 export type Hint = 'move' | 'look' | 'flashlight' | 'hide' | 'run' | 'holdbreath'
 export type Compass = { angle: number; distance: number; rise: number }
 
@@ -28,6 +29,8 @@ export type HorrorHud = {
   hasKeycard: boolean
   hasPower: boolean
   hasOrKey: boolean
+  /** 멀티플레이 술래 여부 (true면 잡기 가능, HUD에 표시) */
+  isSeeker?: boolean
 }
 
 export type GameHooks = {
@@ -42,6 +45,22 @@ export type GameHooks = {
   hud(state: HorrorHud): void
   setLang(lang: 'ko' | 'en'): void
   getLang(): 'ko' | 'en'
+  /** 멀티: 내 포즈를 서버로 (33ms 간격, 응답 대기 없음) */
+  netPose?(pose: { x: number; y: number; z: number; yaw: number; hidden: boolean; speed: number }): void
+  /** 멀티: 술래가 잡기를 주장 — 서버가 거리로 검증 */
+  netCatch?(victimToken: string): void
+  /** 멀티: 서버가 인정한 잡힘/잡기 통보 */
+  netCaught?(by: string, victim: string): void
+  /** 멀티: 서버 스냅샷에서 내 술래 여부 */
+  netSeekerToken?(): string | null
+  /** 멀티: 내 토큰 (술래 판정용) */
+  netMyToken?(): string | null
+  /** 멀티: 원격 플레이어 포즈 적용 (게임이 RemotePlayers로 그림) */
+  netRemotePose?(token: string, seq: number, pose: { x: number; y: number; z: number; yaw: number; hidden: boolean; speed: number }, outfit: string): void
+  /** 멀티: 방 멤버 동기화 (원격 제거·복장) */
+  netMembers?(members: { token: string; name: string; equipped: { outfit: string } }[]): void
+  /** 멀티: 손전등 색상 적용 */
+  netFlashlight?(color: string): void
 }
 
 type Phase = 'intro' | 'keycard' | 'power' | 'diary' | 'orkey' | 'escape'
@@ -107,6 +126,12 @@ export class Game {
   private mirrorTimer = 0
   private fenceClimbDone = false
   private endingDone = false
+  // ── multiplayer (싱글플레이와 분리된 경로: 원격 플레이어 + 술래 판정) ──────
+  readonly remotes: RemotePlayers
+  private mpPoseTimer = 0
+  private mpCatchCooldown = 0
+  private mpCaught = false
+  flashlightColor = '#ffe6b8'
 
   constructor(
     private readonly renderer: Renderer,
@@ -122,9 +147,10 @@ export class Game {
     this.enemy = new Enemy(this.world, this.grid)
     this.enemy.difficultyHard = false
     this.run = createRun(3)
+    this.remotes = new RemotePlayers(this.world.scene)
     this.setupLightsAndPickups()
     this.world.scene.add(this.player.root, this.enemy.group, this.flashTarget)
-    this.cam.reset(this.world.spawn, 0)
+    this.cam.reset(this.world.spawn.clone(), 0)
     this.cam.yaw = 0
   }
 
@@ -186,6 +212,116 @@ export class Game {
   setDifficulty(hard: boolean): void {
     this.difficultyHard = hard
     this.enemy.difficultyHard = hard
+  }
+
+  // ─── multiplayer ───────────────────────────────────────────────────────────
+  /** 멀티 라운드 시작: 같은 병원, 스폰 위치에서 시작. 술래는 서버가 지정한다. */
+  startMultiplayer(spawnIndex = 0): void {
+    this.remotes.clear()
+    this.mpCaught = false
+    this.mpPoseTimer = 0
+    this.mpCatchCooldown = 0
+    this.battery = 100; this.stamina = 100; this.heartbeat = 62
+    this.flashlightOn = true
+    // 멤버 순서대로 스폰을 어긋나게 배치해 서로 겹치지 않게 한다.
+    const base = this.world.spawn
+    // 반경 2.2m 원 위에 배치하고 중심을 보게 해 서로를 볼 수 있게 한다.
+    const ang = (spawnIndex / 8) * Math.PI * 2
+    const spawnPos = new THREE.Vector3(base.x + Math.sin(ang) * 2.2, base.y, base.z + Math.cos(ang) * 2.2)
+    this.player.teleport(spawnPos)
+    this.player.velocity.set(0, 0, 0)
+    const faceYaw = Math.atan2(-(base.x - spawnPos.x), -(base.z - spawnPos.z))
+    this.player.facing = faceYaw
+    this.cam.reset(spawnPos.clone(), faceYaw)
+    this.cam.yaw = faceYaw; this.cam.pitch = 0
+    this.enemy.state = 'dormant'
+    this.enemy.group.visible = false
+    this.hidden = null; this.hiddenId = null
+    this.world.setYardVisible(false)
+    this.ending = 'none'
+    this.mode = 'multiplayer'
+    this.audio.setScore(0.25, false)
+  }
+
+  /** 서버가 인정한 잡힘 — 로컬에서는 연출만, 승패는 서버 이벤트로만 확정된다. */
+  onNetCaught(by: string, victim: string, myToken: string): void {
+    if (victim === myToken) {
+      this.mpCaught = true
+      this.audio.play('caught'); this.audio.play('scream')
+      this.cam.addShake(1)
+      this.hooks.hurt()
+      this.hooks.banner('banner.caught')
+      this.hooks.subtitle('subtitle.enemyNear')
+    } else if (by === myToken) {
+      this.audio.play('stinger')
+      this.hooks.subtitle('subtitle.giggle')
+    }
+  }
+
+  /** 술래가 가장 가까운 원격 플레이어를 잡으려 시도 (서버가 거리로 검증). */
+  private tryMultiplayerCatch(myToken: string | null, seekerToken: string | null): void {
+    if (!myToken || myToken !== seekerToken || this.mpCaught) return
+    this.mpCatchCooldown -= 1 / 60
+    if (this.mpCatchCooldown > 0) return
+    // 원격 포즈는 RemotePlayers가 보유 — 여기서는 거리 2.6m 이내 가장 가까운 상대를 찾는다
+    const p = this.player.position
+    let bestToken: string | null = null; let bestD = 2.6
+    this.remotes.forEachPos((token, pos) => {
+      const d = Math.hypot(pos.x - p.x, pos.z - p.z)
+      if (d < bestD) { bestD = d; bestToken = token }
+    })
+    if (bestToken) {
+      this.mpCatchCooldown = 1.2
+      this.hooks.netCatch?.(bestToken)
+    }
+  }
+
+  private stepMultiplayer(dt: number): void {
+    // 로컬 플레이어는 서버 왕복 없이 즉시 움직인다 (client-owned).
+    const crouchHeld = this.input.held('crouch')
+    const sprintHeld = this.input.held('sprint')
+    const moveLen = Math.hypot(this.input.move.x, this.input.move.y)
+    const sprinting = sprintHeld && !crouchHeld && !this.sprintExhausted && moveLen > 0.1 && !this.hidden
+    if (sprinting) { this.stamina = Math.max(0, this.stamina - dt * 22); if (this.stamina <= 0) this.sprintExhausted = true }
+    else { this.stamina = Math.min(100, this.stamina + dt * 14); if (this.stamina > 25) this.sprintExhausted = false }
+    const effectiveSprint = sprinting && this.stamina > 0
+    if (!this.hidden && !this.mpCaught) {
+      this.player.step(dt, { moveX: this.input.move.x, moveY: this.input.move.y, sprint: effectiveSprint, crouch: crouchHeld, jumpPressed: false, jumpHeld: false, dashPressed: false }, this.cam.yaw, [])
+    }
+    this.physics.step(dt)
+    if (this.flashlightOn && this.battery > 0) {
+      this.battery = Math.max(0, this.battery - dt * 0.85)
+      if (this.battery <= 0) this.flashlightOn = false
+    }
+    // 포즈 전송 33ms 간격 (응답 대기 없음)
+    this.mpPoseTimer -= dt
+    if (this.mpPoseTimer <= 0) {
+      this.mpPoseTimer = 0.033
+      const p = this.player.position
+      this.hooks.netPose?.({ x: p.x, y: p.y, z: p.z, yaw: this.cam.yaw, hidden: !!this.hidden, speed: this.player.speed })
+    }
+    this.remotes.step(dt)
+    // 술래 잡기 시도 (상호작용 키 재활용: E를 누르면 서버에 catch 주장)
+    if (this.input.consume('interact')) {
+      const seeker = this.hooks.netSeekerToken?.() ?? null
+      const mine = this.hooks.netMyToken?.() ?? null
+      this.tryMultiplayerCatch(mine, seeker)
+    }
+    this.pushHudMultiplayer()
+  }
+
+  private pushHudMultiplayer(): void {
+    const seeker = this.hooks.netSeekerToken?.() ?? null
+    const mine = this.hooks.netMyToken?.() ?? null
+    this.hooks.hud({
+      battery: this.battery, stamina: this.stamina, heartbeat: this.heartbeat,
+      hidden: !!this.hidden,
+      objectiveKey: seeker && seeker === mine ? 'objective.seeker' : 'objective.runner',
+      objectiveVars: {},
+      interactLabel: seeker && seeker === mine ? 'interact.catch' : null,
+      threat: 0, diaryCount: 0, hasKeycard: false, hasPower: false, hasOrKey: false,
+      isSeeker: !!seeker && seeker === mine,
+    })
   }
 
   start(tutorial: boolean): void {
@@ -588,6 +724,7 @@ export class Game {
 
   step(dt: number): void {
     this.simTime += dt
+    if (this.mode === 'multiplayer') { this.stepMultiplayer(dt); return }
     const playing = this.mode === 'playing'
     // consume presses always so menus don't leak
     const interactPressed = this.input.consume('interact')
@@ -872,7 +1009,7 @@ export class Game {
       this.cam.camera.fov = 68
       this.cam.camera.updateProjectionMatrix()
     } else {
-      const look = (this.mode === 'playing') ? this.input.takeLook() : { x: 0, y: 0 }
+      const look = (this.mode === 'playing' || this.mode === 'multiplayer') ? this.input.takeLook() : { x: 0, y: 0 }
       if (this.mode === 'playing' && this.tutorial === 'look') {
         this.tutorialLook += Math.abs(look.x) + Math.abs(look.y)
         if (this.tutorialLook > 0.06) {
@@ -880,8 +1017,8 @@ export class Game {
           this.hooks.hint(this.tutorial)
         }
       }
-      const speed = this.mode === 'playing' ? this.player.speed : 0
-      const crouching = this.mode === 'playing' && this.input.held('crouch')
+      const speed = (this.mode === 'playing' || this.mode === 'multiplayer') ? this.player.speed : 0
+      const crouching = (this.mode === 'playing' || this.mode === 'multiplayer') && this.input.held('crouch')
       this.cam.update(target, look, frameSeconds, false, this.reducedMotion, speed, crouching || !!this.hidden, this.mode === 'playing' ? this.threatLevel : 0)
     }
 
@@ -897,6 +1034,8 @@ export class Game {
     // Inside a hiding place the beam only leaks through the door gap — never a full blast.
     const hiddenDim = this.hidden ? 0.08 : 1
     const intensity = this.flashlightOn && this.battery > 0 ? 34 * flicker * hiddenDim : 0
+    // 상점에서 장착한 손전등 색상
+    if (/^#[0-9a-f]{6}$/i.test(this.flashlightColor)) this.flashlight.color.set(this.flashlightColor)
     this.flashlight.angle += (0.42 * cone - this.flashlight.angle) * Math.min(1, frameSeconds * 3)
     this.flashlight.intensity += (intensity - this.flashlight.intensity) * Math.min(1, frameSeconds * 14)
     const camPos = this.cam.camera.position
@@ -916,6 +1055,11 @@ export class Game {
     for (const b of this.batteries) if (!b.taken) b.mesh.rotation.y += frameSeconds * 1.2
 
     this.enemy.animate(frameSeconds, this.mode === 'playing' ? this.player.position : undefined)
+    // 멀티: 적은 그리지 않고(술래가 대신), 원격 플레이어는 RemotePlayers가 그린다
+    if (this.mode === 'multiplayer') {
+      this.enemy.group.visible = false
+      this.remotes.step(frameSeconds)
+    }
     // melt: she slumps into the puddle while the world tracks the progress
     if (this.ending === 'melt') {
       const t = Math.min(1, this.meltTimer / 3.4)
@@ -931,6 +1075,7 @@ export class Game {
   }
 
   compass(): Compass | null {
+    if (this.mode === 'multiplayer') return null
     const obj = this.endingObjective() ?? this.currentObjective()
     const targetPos = this.objectivePos(obj.key)
     if (!targetPos) return null

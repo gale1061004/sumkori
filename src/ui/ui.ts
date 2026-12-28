@@ -5,7 +5,7 @@ import { insertScore, type Difficulty, type Locale, type Quality, type SaveData,
 import type { Compass, Hint, HorrorHud } from '../game/game'
 import { formatClock, stars, type RunState } from '../game/rules'
 
-export type Screen = 'boot' | 'title' | 'hud' | 'pause' | 'settings' | 'leaderboard' | 'results' | 'story'
+export type Screen = 'boot' | 'title' | 'hud' | 'pause' | 'settings' | 'leaderboard' | 'results' | 'story' | 'multiplayer'
 
 export type UiActions = {
   play(): void
@@ -13,6 +13,7 @@ export type UiActions = {
   restart(): void
   quit(): void
   settings(patch: Partial<SaveData>): void
+  multiplayer?(): void
 }
 
 const ICON = {
@@ -309,6 +310,7 @@ export class Ui {
     const action = target.dataset.action
     switch (action) {
       case 'play': this.actions.play(); break
+      case 'multiplayer': this.actions.multiplayer?.(); break
       case 'resume': this.actions.resume(); break
       case 'restart': this.actions.restart(); break
       case 'quit': this.actions.quit(); break
@@ -429,6 +431,7 @@ export class Ui {
     <p class="tagline" data-i18n="game.tagline"></p>
     <nav class="menu">
       <button data-nav class="btn btn-primary" data-action="play"><span data-i18n="menu.play"></span></button>
+      <button data-nav class="btn" data-action="multiplayer"><span data-i18n="menu.multiplayer"></span></button>
       <button data-nav class="btn" data-action="leaderboard"><span data-i18n="menu.leaderboard"></span></button>
       <button data-nav class="btn" data-action="settings"><span data-i18n="menu.settings"></span></button>
     </nav>
@@ -561,6 +564,11 @@ export class Ui {
       <button data-nav class="btn" data-action="quit"><span data-i18n="results.title"></span></button>
     </nav>
   </div>
+</section>
+
+<section class="screen screen-multiplayer screen-modal" data-screen="multiplayer">
+  <div id="multiplayer-root"></div>
+  <footer class="bottom-bar"><div class="prompts"></div><button data-nav class="btn btn-small" data-action="back"><span data-i18n="menu.back"></span></button></footer>
 </section>`
   }
 }

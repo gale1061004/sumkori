@@ -1,0 +1,17 @@
+# Render Blueprint — GitHub 연동 시 이 파일로 자동 배포 (클라우드 컴퓨터 없음).
+# 클라이언트(dist)와 멀티 서버를 같은 오리진에서 서빙하므로 signalingUrl이 필요 없다.
+services:
+  - type: web
+    name: sumkori
+    runtime: node
+    plan: free
+    buildCommand: pnpm install --frozen-lockfile && pnpm build
+    startCommand: node server/authoritative_server.mjs
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: ADMIN_CODE
+        sync: false
+      - key: ALLOWED_ORIGINS
+        value: ""

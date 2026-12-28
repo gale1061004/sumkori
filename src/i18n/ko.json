@@ -134,5 +134,10 @@
   "banner.melt": "그녀가 녹아내린다…",
   "subtitle.finalChase": "뒤에서 무언가 커다랗게 다가온다…",
   "subtitle.melt": "울타리 앞에서 그녀가 녹아내린다…",
-  "subtitle.mirror": "사이드미러 속 병원이… 꿈틀거린다"
+  "subtitle.mirror": "사이드미러 속 병원이… 꿈틀거린다",
+  "menu.multiplayer": "멀티플레이 (친구와 함께)",
+  "multiplayer.title": "멀티플레이 로비",
+  "objective.seeker": "술래 — 친구를 잡아라 (E)",
+  "objective.runner": "숨고 도망쳐라 — 술래를 피하라",
+  "interact.catch": "잡기"
 }
